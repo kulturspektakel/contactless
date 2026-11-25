@@ -1,4 +1,6 @@
 #include "fetch_config.h"
+#include <stdio.h>
+#include <unistd.h>
 #include "configs.pb.h"
 #include "constants.h"
 #include "esp_http_client.h"
@@ -61,6 +63,27 @@ esp_err_t _http_event_handler(esp_http_client_event_t* evt) {
   return ESP_OK;
 }
 
+// Writes a temporary file and renames it over CONFIG_FILE, so a reset mid-write
+// leaves the previous config intact instead of a truncated one.
+static bool write_config_file(const uint8_t* data, size_t length) {
+  char temp_path[48];
+  snprintf(temp_path, sizeof(temp_path), "%s.tmp", CONFIG_FILE);
+  FILE* file = fopen(temp_path, "w");
+  if (file == NULL) {
+    ESP_LOGE(FETCH_CONFIG_TASK, "failed to open %s", temp_path);
+    return false;
+  }
+  bool written = fwrite(data, length, 1, file) == 1;
+  written = fclose(file) == 0 && written;
+  if (!written || rename(temp_path, CONFIG_FILE) != 0) {
+    ESP_LOGE(FETCH_CONFIG_TASK, "failed to write config file");
+    unlink(temp_path);
+    return false;
+  }
+  ESP_LOGI(FETCH_CONFIG_TASK, "config written (%u bytes)", (unsigned)length);
+  return true;
+}
+
 static void send_http_request() {
   if (!(xEventGroupGetBits(event_group) & WIFI_CONNECTED)) {
     ESP_LOGI(FETCH_CONFIG_TASK, "WiFi not connected, skipping config fetch");
@@ -96,30 +119,42 @@ static void send_http_request() {
   }
 
   int status_code = esp_http_client_get_status_code(client);
+  bool complete = esp_http_client_is_complete_data_received(client);
   ESP_LOGI(
       FETCH_CONFIG_TASK,
-      "HTTP GET Status = %d, content_length = %" PRId64,
+      "HTTP GET Status = %d, content_length = %" PRId64 ", received %u bytes%s",
       status_code,
-      esp_http_client_get_content_length(client)
+      esp_http_client_get_content_length(client),
+      (unsigned)bytes_written,
+      complete ? "" : " (incomplete)"
   );
   esp_http_client_cleanup(client);
 
   switch (status_code) {
     case 200:
+      if (!complete || buffer == NULL || bytes_written == 0) {
+        ESP_LOGE(FETCH_CONFIG_TASK, "incomplete response, keeping current config");
+        break;
+      }
       AllLists all_lists = AllLists_init_default;
       pb_istream_t stream = pb_istream_from_buffer(buffer, bytes_written);
 
-      // check if we can decode the protobuf
+      // A body cut off between two product lists still decodes; timestamp is
+      // serialized after the lists, so a missing one means a truncated config.
       if (!pb_decode(&stream, AllLists_fields, &all_lists)) {
         ESP_LOGE(FETCH_CONFIG_TASK, "failed to decode protobuf");
         break;
       }
+      int32_t timestamp = all_lists.timestamp;
       pb_release(AllLists_fields, &all_lists);
+      if (timestamp == 0) {
+        ESP_LOGE(FETCH_CONFIG_TASK, "config has no timestamp, keeping current config");
+        break;
+      }
 
-      FILE* config_file = fopen(CONFIG_FILE, "w");
-      size_t files_written = fwrite(buffer, bytes_written, 1, config_file);
-      ESP_LOGI(FETCH_CONFIG_TASK, "written %d files", files_written);
-      fclose(config_file);
+      if (!write_config_file(buffer, bytes_written)) {
+        break;
+      }
       xEventGroupSetBits(event_group, CONFIG_UPDATE_PENDING);
       int new_list_id = -1;
       xQueueSend(config_update_queue, &new_list_id, 0);

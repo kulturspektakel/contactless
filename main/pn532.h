@@ -159,7 +159,8 @@ bool pn532_send_cmd_check_ack(uint8_t* cmd, uint8_t cmdlen, uint16_t timeout);
 bool pn532_write_gpio(uint8_t pinstate);
 uint8_t pn532_read_gpio(void);
 bool pn532_set_passive_activation_retries(uint8_t max_retries);
-bool pn532_read_data(uint8_t* buff, uint8_t n);
+bool pn532_read_data(uint8_t* buff, uint16_t n);
+bool pn532_set_rf_field(bool on);
 int pn532_antenna_test(bool decrease_lower_threshold, uint8_t andet_ithh);
 
 // ISO14443A functions
@@ -169,12 +170,18 @@ bool iso14443a_read_passive_target_id(
     uint8_t* uid_len,
     uint16_t timeout
 );  // timeout 0 means no timeout - will block forever.
+// SEL_RES (SAK) of the last successfully inlisted target; bit 0x20 = ISO-DEP.
+uint8_t iso14443a_last_sak(void);
+// response_len is in/out capacity; responses up to a full PN532 frame fit.
 bool iso14443a_in_data_exchange(
-    uint8_t* send,
+    const uint8_t* send,
     uint8_t send_len,
     uint8_t* response,
-    uint8_t* response_len
+    uint16_t* response_len
 );
+// Raw frame via InCommunicateThru with hardware CRC off; the frame must end in
+// its own CRC_A. No response expected.
+bool iso14443a_send_raw_frame(const uint8_t* frame, uint8_t len);
 bool iso14443a_in_list_passive_targers();
 bool iso14443a_in_auto_poll(uint8_t period);
 bool iso14443a_in_deselect();

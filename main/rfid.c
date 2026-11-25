@@ -13,6 +13,7 @@
 #include "pn532.h"
 #include "event_group.h"
 #include "state_machine.h"
+#include "vas.h"
 
 typedef struct {
   uint8_t bytes[10];
@@ -41,6 +42,9 @@ static uint8_t PAGE_4[16] = {
 ultralight_card_info_t current_card = {0};
 
 #define MINIMUM_CARD_TIME 1500
+#define RFID_POLL_INTERVAL 100  // ms between polls while no card is present
+#define RFID_POLL_TIMEOUT 500   // ms; one activation attempt answers well within this
+#define VAS_COOLDOWN 3000       // ms with the field off after an Apple VAS read
 #define OFFSET_COUNTER LENGTH_ID
 #define OFFSET_VALID_UNTIL LENGTH_ID
 #define OFFSET_DEPOSIT LENGTH_ID + LENGTH_COUNTER
@@ -107,30 +111,9 @@ static int is_alpha_numeric(char c) {
          (c >= '0' && c <= '9');    // Base64 special characters
 }
 
-static event_t read_card(byte_array_t* uid) {
-  ultralight_card_info_t new_card = {0};
-  memcpy(new_card.id, uid->bytes, LENGTH_ID);
-
-  // read /$$/ prefix and payload
-  uint8_t data[CARD_IMAGE_LENGTH];
-  if (!mfu_read_page(8, data, 16) || !mfu_read_page(12, data + 16, sizeof(data) - 16)) {
-    ESP_LOGE(RFID_TASK, "Reading payload failed");
-    return CARD_DETECTED_NOT_READABLE;
-  }
-  memcpy(new_card.raw_payload, data, sizeof(data));
-  new_card.raw_payload_valid = true;
-
-  // check if card is uninitialized
-  char zeros[sizeof(data)] = {0};
-  ESP_LOG_BUFFER_HEX(RFID_TASK, data, sizeof(data));
-  if (memcmp(data, zeros, sizeof(data)) == 0) {
-    ESP_LOGI(RFID_TASK, "Card is empty");
-    current_card = new_card;
-    return CARD_DETECTED_UNINITIALIZED;
-  }
-
-  uint8_t* payload = data + 4;  // skip header
-
+// Decodes PAYLOAD_BASE64_LENGTH web-safe Base64 characters in place; payload
+// must have room for one padding byte after them.
+static bool decode_payload(uint8_t* payload, uint8_t decoded_payload[PAYLOAD_RAW_LENGTH]) {
   // Convert web-safe base64 to standard base64
   payload[PAYLOAD_BASE64_LENGTH] = '=';  // add padding for base64
   for (size_t i = 0; i < PAYLOAD_BASE64_LENGTH; i++) {
@@ -145,7 +128,6 @@ static event_t read_card(byte_array_t* uid) {
     }
   }
 
-  uint8_t decoded_payload[PAYLOAD_RAW_LENGTH];
   size_t size_decoded = 0;
   int decode_error = mbedtls_base64_decode(
       decoded_payload, PAYLOAD_RAW_LENGTH, &size_decoded, payload, PAYLOAD_BASE64_LENGTH + 1
@@ -154,11 +136,20 @@ static event_t read_card(byte_array_t* uid) {
     ESP_LOGE(
         RFID_TASK, "Decoding payload failed. Error %d, decoded %d", decode_error, size_decoded
     );
-    ESP_LOG_BUFFER_HEX(RFID_TASK, decoded_payload, PAYLOAD_BASE64_LENGTH);
-    return CARD_DETECTED_INVALID;
+    return false;
   } else if (size_decoded != PAYLOAD_RAW_LENGTH) {
     ESP_LOGE(RFID_TASK, "Decoded payload has wrong size %d", size_decoded);
     ESP_LOG_BUFFER_HEX(RFID_TASK, decoded_payload, size_decoded);
+    return false;
+  }
+  return true;
+}
+
+// Decodes and verifies a card image (prefix + Base64 payload, pages 8–14).
+// Sets current_card once the payload is decoded, even if verification fails.
+static event_t parse_card(uint8_t data[CARD_IMAGE_LENGTH], ultralight_card_info_t new_card) {
+  uint8_t decoded_payload[PAYLOAD_RAW_LENGTH];
+  if (!decode_payload(data + 4, decoded_payload)) {  // skip header
     return CARD_DETECTED_INVALID;
   }
 
@@ -173,8 +164,13 @@ static event_t read_card(byte_array_t* uid) {
     ESP_LOGE(RFID_TASK, "Invalid prefix: %c%c%c%c", data[0], data[1], data[2], data[3]);
     return CARD_DETECTED_INVALID;
   }
+  if (new_card.read_only) {
+    // A Wallet pass has no tag UID; the signed ID is the one in its payload.
+    memcpy(new_card.id, decoded_payload, LENGTH_ID);
+  }
 
-  ESP_LOG_BUFFER_HEX(RFID_TASK, decoded_payload, PAYLOAD_RAW_LENGTH);
+  // Only the ID: the rest of the payload, incl. its signature, is a credential.
+  ESP_LOG_BUFFER_HEX(RFID_TASK, new_card.id, LENGTH_ID);
 
   memcpy(new_card.signature, decoded_payload + OFFSET_SIGNATURE, LENGTH_SIGNATURE);
 
@@ -222,13 +218,51 @@ static event_t read_card(byte_array_t* uid) {
   uint8_t hash[LENGTH_SIGNATURE];
   calculate_signature_ultralight(hash, &new_card);
   if (memcmp(hash, new_card.signature, LENGTH_SIGNATURE) != 0) {
+    // Never log hash: it is the valid signature for these card values.
     ESP_LOGE(RFID_TASK, "Signature mismatch: hash != signature");
-    ESP_LOG_BUFFER_HEX(RFID_TASK, hash, 5);
-    ESP_LOG_BUFFER_HEX(RFID_TASK, new_card.signature, 5);
     return CARD_DETECTED_SKIPPED_SECURITY;
   }
 
   return CARD_DETECTED_OK;
+}
+
+static event_t read_card(byte_array_t* uid) {
+  ultralight_card_info_t new_card = {0};
+  memcpy(new_card.id, uid->bytes, LENGTH_ID);
+
+  // read /$$/ prefix and payload
+  uint8_t data[CARD_IMAGE_LENGTH];
+  if (!mfu_read_page(8, data, 16) || !mfu_read_page(12, data + 16, sizeof(data) - 16)) {
+    ESP_LOGE(RFID_TASK, "Reading payload failed");
+    return CARD_DETECTED_NOT_READABLE;
+  }
+  memcpy(new_card.raw_payload, data, sizeof(data));
+  new_card.raw_payload_valid = true;
+
+  // check if card is uninitialized
+  char zeros[sizeof(data)] = {0};
+  if (memcmp(data, zeros, sizeof(data)) == 0) {
+    ESP_LOGI(RFID_TASK, "Card is empty");
+    current_card = new_card;
+    return CARD_DETECTED_UNINITIALIZED;
+  }
+
+  return parse_card(data, new_card);
+}
+
+// A Wallet pass carries the Base64 payload of a crew card (with or without
+// its "=" padding) and is read as that card, except that it can't be written.
+static event_t read_wallet_pass(const uint8_t* pass, size_t length) {
+  if (length > 0 && pass[length - 1] == '=') {
+    length--;
+  }
+  if (length != PAYLOAD_BASE64_LENGTH) {
+    ESP_LOGE(RFID_TASK, "Wallet pass payload has wrong length %u", (unsigned)length);
+    return CARD_DETECTED_INVALID;
+  }
+  uint8_t data[CARD_IMAGE_LENGTH] = "/$c/";
+  memcpy(data + 4, pass, PAYLOAD_BASE64_LENGTH);
+  return parse_card(data, (ultralight_card_info_t){.read_only = true});
 }
 
 static void calculate_password(uint8_t* uid, uint8_t* password, uint8_t* pack) {
@@ -274,7 +308,6 @@ static bool crew_card_payload(ultralight_card_info_t* card, uint8_t* write_data)
   memcpy(buffer, &card->id, LENGTH_ID);
   memcpy(buffer + OFFSET_VALID_UNTIL, &card->data.crew.valid_until, LENGTH_VALID_UNTIL);
   calculate_signature_ultralight(buffer + OFFSET_SIGNATURE, card);
-  ESP_LOG_BUFFER_HEX(RFID_TASK, buffer, PAYLOAD_RAW_LENGTH);
   return encode_payload(buffer, write_data);
 }
 
@@ -525,9 +558,6 @@ static bool initialize_card(ultralight_card_info_t* card, bool is_uninitialized)
     if (!mfu_write_page(i + 9, &write_data[4 * i])) {
       ESP_LOGE(RFID_TASK, "Writing payload failed at page %d", i);
       return false;
-    } else {
-      ESP_LOGI(RFID_TASK, "Writing payload page %d:", i);
-      ESP_LOG_BUFFER_HEX(RFID_TASK, &write_data[4 * i], 4);
     }
   }
 
@@ -592,6 +622,15 @@ void rfid(void* params) {
     trigger_event(FATAL_ERROR);
   }
 
+  // Poll once per InListPassiveTarget instead of blocking inside the PN532, so
+  // the VAS ECP frame can go out between polls. iPhones only present a pass
+  // after seeing it.
+  if (!pn532_set_rf_field(true) || !pn532_set_passive_activation_retries(0x00)) {
+    ESP_LOGE(RFID_TASK, "RF configuration failed");
+  }
+
+  vas_load_key();
+
   uint32_t versiondata = pn532_get_firmware_version();
   // Got ok data, print it out!
   ESP_LOGI(RFID_TASK, "Found chip PN5%lx", (versiondata >> 24) & 0xFF);
@@ -623,12 +662,52 @@ void rfid(void* params) {
     }
 
     // wait for card
-    if (!iso14443a_read_passive_target_id(PN532_MIFARE_ISO14443A, uid.bytes, &uid.length, 0)) {
+    vas_send_ecp();
+    // Bounded, so an unresponsive PN532 gets resynchronized instead of
+    // blocking the task forever.
+    if (!iso14443a_read_passive_target_id(
+            PN532_MIFARE_ISO14443A, uid.bytes, &uid.length, RFID_POLL_TIMEOUT
+        )) {
+      vTaskDelay(RFID_POLL_INTERVAL / portTICK_PERIOD_MS);
       continue;
     }
 
     ESP_LOGI(RFID_TASK, "Card detected:");
     ESP_LOG_BUFFER_HEX(RFID_TASK, uid.bytes, uid.length);
+
+    uint8_t pass[VAS_PAYLOAD_SIZE];
+    size_t pass_length = 0;
+    vas_result_t vas = vas_read(pass, &pass_length);
+    if (vas != VAS_NOT_PRESENT) {
+      // Deselect ends the VAS transaction so the next poll can find the phone
+      // again. While it waits for authentication, re-poll right away. After a
+      // finished read, dropping the field shows the checkmark and the pause
+      // keeps the phone from being read again straight away. Only a decrypted
+      // pass sends a card event, and so the CARD_REMOVED that ends it.
+      iso14443a_in_deselect();
+      if (vas == VAS_RETRY) {
+        vTaskDelay(RFID_POLL_INTERVAL / portTICK_PERIOD_MS);
+        continue;
+      }
+      bool pass_read = vas == VAS_PASS_READ;
+      if (pass_read) {
+        trigger_event(read_wallet_pass(pass, pass_length));
+      }
+      // VAS (software ECDH) is the deepest path on this task; this shows how
+      // much of the RFID task stack it leaves unused.
+      ESP_LOGI(
+          RFID_TASK,
+          "Stack headroom after VAS read: %u bytes",
+          (unsigned)uxTaskGetStackHighWaterMark(NULL)
+      );
+      pn532_set_rf_field(false);
+      vTaskDelay(VAS_COOLDOWN / portTICK_PERIOD_MS);
+      pn532_set_rf_field(true);
+      if (pass_read) {
+        trigger_event(CARD_REMOVED);
+      }
+      continue;
+    }
 
     card_seen_at = esp_timer_get_time();
 

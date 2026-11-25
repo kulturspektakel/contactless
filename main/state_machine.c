@@ -66,8 +66,17 @@ static void timeout(int ms) {
   }
 }
 
+// Set once STARTUP_COMPLETED is processed: all STARTUP_BITS (config, time,
+// device ID, salt) are loaded. Until then the device stays in the main menu.
+static bool startup_completed = false;
+// All STARTUP_BITS are set; STARTUP_COMPLETED follows after the boot screen.
+static volatile bool startup_bits_ready = false;
+
 static mode_type default_mode() {
   current_state.menu_index_active = -1;
+  if (!startup_completed) {
+    return MAIN_MENU;  // nothing to charge with yet
+  }
   return current_state.is_privileged ? PRIVILEGED_TOPUP : CHARGE_LIST;
 }
 
@@ -584,6 +593,10 @@ static mode_type main_starting_up(event_t event) {
   switch (event) {
     case STARTUP_COMPLETED:
       return default_mode();
+    case TIMEOUT:
+      // Boot screen is over but something is still missing: show the menu,
+      // which lists what is loaded and offers config update / WiFi retry.
+      return startup_bits_ready ? MAIN_STARTING_UP : MAIN_MENU;
 
     // stay in same state
     default:
@@ -984,6 +997,9 @@ static mode_type main_menu(event_t event) {
           timeout(400);
           break;
         case MENU_INITIALIZE_CARD:
+          if (!startup_completed) {
+            break;  // card signatures need the salt
+          }
           current_state.menu_index_active = MENU_INITIALIZE_CARD;
           if (current_state.is_privileged) {
             current_state.data_to_write.type = CREW;
@@ -1003,6 +1019,7 @@ static mode_type main_menu(event_t event) {
       }
       break;
     case KEY_D:
+    case STARTUP_COMPLETED:
       return default_mode();
     case TIMEOUT:
       current_state.menu_index_active = -1;
@@ -1013,7 +1030,25 @@ static mode_type main_menu(event_t event) {
   return MAIN_MENU;
 }
 
+static mode_type dispatch_event(event_t event);
+
 static mode_type process_event(event_t event) {
+  if (event == STARTUP_COMPLETED) {
+    startup_completed = true;
+  }
+  mode_type mode = dispatch_event(event);
+  // Every mode that writes the presented card goes through one of these; a
+  // read-only card (Wallet pass) can never complete that write.
+  if ((mode == WRITE_CARD || mode == WRITE_CARD_INITIALIZE) && mode != current_state.mode &&
+      current_card.read_only) {
+    current_state.card_error = CARD_READ_ONLY;
+    trigger_beep(BEEP_LONG);
+    return READ_FAILED;
+  }
+  return mode;
+}
+
+static mode_type dispatch_event(event_t event) {
   if (event == FATAL_ERROR) {
     return MAIN_MENU;
   } else if (event == ENTER_POWER_SAVE) {
@@ -1084,29 +1119,28 @@ static mode_type process_event(event_t event) {
   return current_state.mode;
 }
 
+static void startup_gate(void* params) {
+  xEventGroupWaitBits(event_group, STARTUP_BITS, pdFALSE, pdTRUE, portMAX_DELAY);
+  startup_bits_ready = true;
+  int64_t remaining_us = current_state.expected_bootup_time - esp_timer_get_time();
+  if (remaining_us > 0) {
+    vTaskDelay(pdMS_TO_TICKS(remaining_us / 1000));  // let the boot screen finish
+  }
+  trigger_event(STARTUP_COMPLETED);
+  trigger_beep(STARTUP);
+  vTaskDelete(NULL);
+}
+
 void state_machine(void* params) {
   state_events = xQueueCreate(5, sizeof(int));
   portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
   current_state.expected_bootup_time = esp_timer_get_time() + BOOTSCREEN_DELAY_MS * 1000;
 
   ESP_LOGI(TAG, "waiting for startup to complete");
-
-  while (true) {
-    xEventGroupWaitBits(
-        event_group, STARTUP_BITS, pdFALSE, pdFALSE, BOOTSCREEN_DELAY_MS / portTICK_PERIOD_MS
-    );
-    if (xEventGroupGetBits(event_group) & STARTUP_BITS) {
-      vTaskDelay(
-          (current_state.expected_bootup_time - esp_timer_get_time()) / 1000 / portTICK_PERIOD_MS
-      );
-      break;
-    } else {
-      current_state.mode = MAIN_MENU;
-      trigger_event(DISPLAY_NEEDS_UPDATE);
-    }
-  }
-  trigger_event(STARTUP_COMPLETED);
-  trigger_beep(STARTUP);
+  // Events are processed from the start, so the menu stays usable while the
+  // gate waits for every startup bit.
+  timeout(BOOTSCREEN_DELAY_MS);
+  xTaskCreate(&startup_gate, "startup_gate", 2048, NULL, TASK_PRIO_NORMAL, NULL);
 
   event_t event;
   while (true) {

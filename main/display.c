@@ -724,6 +724,9 @@ static void read_failed(u8g2_t* u8g2) {
     case CARD_SUSPENDED:
       display_error(u8g2, "Karte nicht", "mehr gültig", y);
       break;
+    case CARD_READ_ONLY:
+      display_error(u8g2, "Nicht mit", "Wallet-Pass", y);
+      break;
     default:
       display_error(u8g2, "Karte defekt", NULL, y);
       if (has_card()) {

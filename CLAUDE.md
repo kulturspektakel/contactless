@@ -68,6 +68,19 @@ after any defaults change.
   gate referenced below).
 - `main/rfid.c`, `main/pn532.c` — PN532 driver (I²C) and Mifare Ultralight
   tag handling.
+- `main/vas.c` — Apple VAS (Wallet NFC pass) reader: ECP frame, SELECT
+  `OSE.VAS.01`, GET VAS DATA, ECDH + AES-GCM decrypt. Pass type ID
+  (`pass.de.kulturspektakel.crew`) is hard-coded; the reader private key is
+  NVS `device_config/vas_key` (32-byte blob, never in the repo), loaded by
+  `vas_load_key()` at RFID start, which also derives the key ID. No key =
+  VAS off. Called from
+  the `rfid.c` poll loop for ISO-DEP targets (SAK `0x20`). The pass message is
+  a crew card's Base64 payload; `read_wallet_pass()` wraps it in a `/$c/` card
+  image and runs it through the same `parse_card()` as a tag, taking the card
+  ID from the payload and setting `read_only`. It then sends the normal card
+  events. A pass can't be written, so `process_event()` refuses any transition
+  into `WRITE_CARD` / `WRITE_CARD_INITIALIZE` for a read-only card
+  (`CARD_READ_ONLY` error) — keep new write modes behind those two states.
 - `main/display.c` — u8g2-based SSD1309 OLED rendering.
 - `main/constants.h` — API host, NVS namespace/key names, task names, task
   priority constants, balance limits.

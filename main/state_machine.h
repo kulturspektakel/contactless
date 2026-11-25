@@ -97,6 +97,8 @@ typedef struct {
   // data_before_write copy retains the originally authorized recovery baseline.
   uint8_t raw_payload[28];
   bool raw_payload_valid;
+  // Apple Wallet pass: reads as a crew card, but cannot be written.
+  bool read_only;
   union {
     struct {
       uint16_t counter;
@@ -118,7 +120,8 @@ typedef enum {
   OLD_CARD,
   INVALID_SIGNATURE,
   CARD_EXPIRED,
-  CARD_SUSPENDED
+  CARD_SUSPENDED,
+  CARD_READ_ONLY
 } card_error_t;
 
 typedef struct {

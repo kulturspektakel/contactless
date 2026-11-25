@@ -33,6 +33,7 @@ uint8_t _uid[7];       // ISO14443A uid
 uint8_t _uidLen;       // uid len
 uint8_t _key[6];       // Mifare Classic key
 uint8_t _inListedTag;  // Tg number of inlisted tag.
+static uint8_t _inListedSak;  // SEL_RES of inlisted tag.
 
 // IRQ Event handler
 #define ESP_INTR_FLAG_DEFAULT 0
@@ -43,8 +44,12 @@ static QueueHandle_t IRQQueue = NULL;
 #define MIFARE_LEVEL ESP_LOG_VERBOSE
 #define CONFIG_ENABLE_IRQ_ISR
 
+// Commands and ordinary responses stay within 64 bytes. Only ISO-DEP APDU
+// responses read a full normal information frame (LEN <= 255).
 #define PN532_PACKBUFFSIZ 64
-uint8_t pn532_packetbuffer[PN532_PACKBUFFSIZ];
+#define PN532_MAX_FRAMESIZ 264
+#define PN532_STATUS_READ_LEN 16
+uint8_t pn532_packetbuffer[PN532_MAX_FRAMESIZ];
 uint8_t ACK_PACKET[] = {0x0, 0x0, 0xFF, 0x0, 0xFF, 0x0};
 uint8_t NACK_PACKET[] = {0x0, 0x0, 0xFF, 0xFF, 0x0, 0x0};
 static bool pn532_needs_resync = false;
@@ -242,11 +247,11 @@ bool pn532_init(uint8_t sda, uint8_t scl, uint8_t reset, uint8_t irq, i2c_port_t
  @return true if read success, false otherwise
  */
 /**************************************************************************/
-bool pn532_read_data(uint8_t* buff, uint8_t n) {
-  if (buff == NULL || n == 0 || n > PN532_PACKBUFFSIZ) {
+bool pn532_read_data(uint8_t* buff, uint16_t n) {
+  if (buff == NULL || n == 0 || n > PN532_MAX_FRAMESIZ) {
     return false;
   }
-  uint8_t buffer[PN532_PACKBUFFSIZ + 1];
+  uint8_t buffer[PN532_MAX_FRAMESIZ + 1];
   i2c_cmd_handle_t i2ccmd = i2c_cmd_link_create();
   if (i2ccmd == NULL) {
     return false;
@@ -342,15 +347,20 @@ bool waitready(uint16_t timeout) {
   return true;
 }
 
-static int pn532_read_response(uint8_t command, uint16_t timeout, uint8_t* frame) {
+static int pn532_read_response(
+    uint8_t command,
+    uint16_t timeout,
+    uint8_t* frame,
+    uint16_t read_len
+) {
   // A STOP discards unread frame bytes: read the bounded frame in one transaction.
-  if (!waitready(timeout) || !pn532_read_data(frame, PN532_PACKBUFFSIZ)) {
+  if (!waitready(timeout) || !pn532_read_data(frame, read_len)) {
     pn532_needs_resync = true;
     return -1;
   }
   uint8_t length = frame[3];
   if (frame[0] != 0 || frame[1] != 0 || frame[2] != 0xFF || length < 2 ||
-      length > PN532_PACKBUFFSIZ - 7 || (uint8_t)(length + frame[4]) != 0 ||
+      length > read_len - 7 || (uint8_t)(length + frame[4]) != 0 ||
       frame[5] != PN532_PN532TOHOST || frame[6] != (uint8_t)(command + 1) ||
       frame[length + 6] != PN532_POSTAMBLE) {
     pn532_needs_resync = true;
@@ -374,7 +384,7 @@ static bool pn532_resynchronize(void) {
   uint8_t response[PN532_PACKBUFFSIZ];
   if (!pn532_write_frame(pn532ack, sizeof(pn532ack)) || !writecommand(&command, 1) ||
       !waitready(I2C_WRITE_TIMEOUT) || !readack() ||
-      pn532_read_response(command, I2C_READ_TIMEOUT, response) != 4) {
+      pn532_read_response(command, I2C_READ_TIMEOUT, response, PN532_PACKBUFFSIZ) != 4) {
     return false;
   }
   // A complete harmless exchange is the synchronization barrier; IRQ going
@@ -398,7 +408,13 @@ static bool pn532_resynchronize(void) {
 // default timeout of one second
 bool pn532_send_cmd_check_ack(uint8_t* cmd, uint8_t cmdlen, uint16_t timeout) {
   if (pn532_needs_resync && !pn532_resynchronize()) {
-    ESP_LOGE(TAG, "PN532 resynchronization failed");
+    // Both lines should idle high; a low SDA means a device is holding the bus.
+    ESP_LOGE(
+        TAG,
+        "PN532 resynchronization failed (SDA %d, SCL %d)",
+        gpio_get_level(SDA_PIN),
+        gpio_get_level(SCL_PIN)
+    );
     return false;
   }
   if (!writecommand(cmd, cmdlen) || !waitready(timeout) || !readack()) {
@@ -411,12 +427,16 @@ bool pn532_send_cmd_check_ack(uint8_t* cmd, uint8_t cmdlen, uint16_t timeout) {
 
 // Only the RFID task owns the driver. Keep its command, ACK and response in
 // one synchronous exchange before another operation can use the shared buffer.
-static int pn532_exchange(uint8_t cmdlen, uint16_t timeout) {
+static int pn532_exchange_sized(uint8_t cmdlen, uint16_t timeout, uint16_t read_len) {
   uint8_t command = pn532_packetbuffer[0];
   if (!pn532_send_cmd_check_ack(pn532_packetbuffer, cmdlen, I2C_WRITE_TIMEOUT)) {
     return -1;
   }
-  return pn532_read_response(command, timeout, pn532_packetbuffer);
+  return pn532_read_response(command, timeout, pn532_packetbuffer, read_len);
+}
+
+static int pn532_exchange(uint8_t cmdlen, uint16_t timeout) {
+  return pn532_exchange_sized(cmdlen, timeout, PN532_PACKBUFFSIZ);
 }
 
 /**************************************************************************/
@@ -520,6 +540,13 @@ bool pn532_set_passive_activation_retries(uint8_t max_retries) {
   return pn532_exchange(5, I2C_READ_TIMEOUT) == 0;
 }
 
+bool pn532_set_rf_field(bool on) {
+  pn532_packetbuffer[0] = PN532_COMMAND_RFCONFIGURATION;
+  pn532_packetbuffer[1] = 1;  // Config item 1 (RF field)
+  pn532_packetbuffer[2] = on ? 0x01 : 0x00;
+  return pn532_exchange(3, I2C_READ_TIMEOUT) == 0;
+}
+
 /***** ISO14443A Commands ******/
 
 /**************************************************************************/
@@ -555,7 +582,12 @@ bool iso14443a_read_passive_target_id(
   memcpy(uid, pn532_packetbuffer + 13, length_id);
   *uid_len = length_id;
   _inListedTag = pn532_packetbuffer[8];
+  _inListedSak = pn532_packetbuffer[11];
   return true;
+}
+
+uint8_t iso14443a_last_sak(void) {
+  return _inListedSak;
 }
 
 /**************************************************************************/
@@ -569,10 +601,10 @@ bool iso14443a_read_passive_target_id(
  */
 /**************************************************************************/
 bool iso14443a_in_data_exchange(
-    uint8_t* send,
+    const uint8_t* send,
     uint8_t send_len,
     uint8_t* response,
-    uint8_t* response_len
+    uint16_t* response_len
 ) {
   if (send_len > PN532_PACKBUFFSIZ - 2) {
     return false;
@@ -580,13 +612,42 @@ bool iso14443a_in_data_exchange(
   pn532_packetbuffer[0] = PN532_COMMAND_INDATAEXCHANGE;
   pn532_packetbuffer[1] = _inListedTag;
   memcpy(pn532_packetbuffer + 2, send, send_len);
-  int length = pn532_exchange(send_len + 2, I2C_READ_TIMEOUT);
+  int length = pn532_exchange_sized(send_len + 2, I2C_READ_TIMEOUT, PN532_MAX_FRAMESIZ);
   if (length < 1 || pn532_packetbuffer[7] != 0 || length - 1 > *response_len) {
     return false;
   }
   memcpy(response, pn532_packetbuffer + 8, length - 1);
   *response_len = length - 1;
   return true;
+}
+
+bool iso14443a_send_raw_frame(const uint8_t* frame, uint8_t len) {
+  if (len > PN532_PACKBUFFSIZ - 1) {
+    return false;
+  }
+  // After a poll without a target the CIU is still set up for the 7-bit
+  // WUPA/REQA short frame. Send whole bytes without hardware CRC; the frame
+  // carries its own CRC_A. InListPassiveTarget reconfigures both for itself.
+  // Both replies are status-only frames, so a short read suffices.
+  pn532_packetbuffer[0] = PN532_COMMAND_WRITEREGISTER;
+  pn532_packetbuffer[1] = 0x63;  // CIU_TxMode: 106 kbps, Type A, no CRC
+  pn532_packetbuffer[2] = 0x02;
+  pn532_packetbuffer[3] = 0x00;
+  pn532_packetbuffer[4] = 0x63;  // CIU_RxMode: 106 kbps, Type A, no CRC
+  pn532_packetbuffer[5] = 0x03;
+  pn532_packetbuffer[6] = 0x00;
+  pn532_packetbuffer[7] = 0x63;  // CIU_BitFraming: TxLastBits = 0 (full bytes)
+  pn532_packetbuffer[8] = 0x3D;
+  pn532_packetbuffer[9] = 0x00;
+  if (pn532_exchange_sized(10, I2C_READ_TIMEOUT, PN532_STATUS_READ_LEN) != 0) {
+    return false;
+  }
+  pn532_packetbuffer[0] = PN532_COMMAND_INCOMMUNICATETHRU;
+  memcpy(pn532_packetbuffer + 1, frame, len);
+  // Nothing answers the frame, so the PN532's timeout status (0x01) is the
+  // expected outcome; only a missing or malformed PN532 response is a failure.
+  int length = pn532_exchange_sized(len + 1, I2C_READ_TIMEOUT, PN532_STATUS_READ_LEN);
+  return length >= 1 && (pn532_packetbuffer[7] == 0x00 || pn532_packetbuffer[7] == 0x01);
 }
 
 bool iso14443a_in_deselect() {

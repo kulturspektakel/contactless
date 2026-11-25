@@ -31,6 +31,11 @@ static uint8_t increment_values[16];
 static uint8_t written_pages[64];
 static uint8_t written_bytes[64][4];
 static event_t terminal_event;
+static event_t events[8];
+static unsigned event_count;
+static vas_result_t vas_outcome;
+static uint8_t vas_payload[VAS_PAYLOAD_SIZE];
+static size_t vas_payload_length;
 static jmp_buf task_exit;
 static bool in_task;
 static void put_card_payload(const ultralight_card_info_t *card);
@@ -185,10 +190,21 @@ bool pn532_sam_configuration(void) { return true; }
 uint32_t pn532_get_firmware_version(void) { return UINT32_C(0x32010607); }
 bool iso14443a_in_deselect(void) { return true; }
 bool iso14443a_in_auto_poll(uint8_t period) { (void)period; return false; }
+bool pn532_set_rf_field(bool on) { (void)on; return true; }
+bool pn532_set_passive_activation_retries(uint8_t retries) { (void)retries; return true; }
+void vas_load_key(void) {}
+unsigned uxTaskGetStackHighWaterMark(void *task) { (void)task; return 0; }
+bool vas_send_ecp(void) { return true; }
+vas_result_t vas_read(uint8_t payload[VAS_PAYLOAD_SIZE], size_t *payload_length) {
+  CHECK(vas_payload_length <= VAS_PAYLOAD_SIZE);
+  memcpy(payload, vas_payload, vas_payload_length);
+  *payload_length = vas_payload_length;
+  return vas_outcome;
+}
 bool iso14443a_read_passive_target_id(uint8_t baud, uint8_t *uid, uint8_t *length,
                                      uint16_t timeout) {
   (void)baud;
-  if (timeout == 0) {
+  if (timeout == RFID_POLL_TIMEOUT) {
     CHECK(in_task);
     if (++selections > 1) longjmp(task_exit, 2);
   } else {
@@ -222,6 +238,8 @@ card_error_t validate_values(int balance, int deposit) {
 }
 void trigger_event(event_t event) {
   CHECK(event != FATAL_ERROR);
+  CHECK(event_count < sizeof(events) / sizeof(events[0]));
+  events[event_count++] = event;
   if (event == WRITE_SUCCESSFUL || event == WRITE_UNSUCCESSFUL) {
     terminal_event = event;
     CHECK(in_task);
@@ -283,11 +301,14 @@ static void begin_case(const char *name) {
   memset(written_pages, 0, sizeof(written_pages));
   memset(written_bytes, 0, sizeof(written_bytes));
   terminal_event = FATAL_ERROR;
+  vas_outcome = VAS_NOT_PRESENT;
+  vas_payload_length = 0;
   put_card_payload(&current_card);
   save_baseline(CARD_DETECTED_OK);
   current_state.data_to_write = current_card;
   current_state.data_to_write.data.regular.counter = 41;
   current_state.data_to_write.data.regular.balance = 1700;
+  event_count = 0;
 }
 
 static int run_presentation(void) {
@@ -718,6 +739,69 @@ static void test_raw_repair_snapshots(void) {
   }
 }
 
+static const uint8_t pass_id[LENGTH_ID] = {0x77, 1, 2, 3, 4, 5, 6};
+
+/* Base64 payload of a crew card with pass_id, as the backend puts it in a pass. */
+static size_t pass_text(char *text, uint16_t valid_until, bool padded) {
+  ultralight_card_info_t pass_card = {.type = CREW};
+  memcpy(pass_card.id, pass_id, LENGTH_ID);
+  pass_card.data.crew.valid_until = valid_until;
+  put_card_payload(&pass_card);
+  memcpy(text, tag_pages[9], PAYLOAD_BASE64_LENGTH);
+  memset(tag_pages, 0, sizeof(tag_pages));
+  if (padded) text[PAYLOAD_BASE64_LENGTH] = '=';
+  return PAYLOAD_BASE64_LENGTH + padded;
+}
+
+static void expect_pass_rejected(const char *text, size_t length) {
+  ultralight_card_info_t before = current_card;
+  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_INVALID);
+  CHECK(memcmp(&before, &current_card, sizeof(before)) == 0);
+}
+
+static void test_wallet_pass(void) {
+  char text[64];
+  size_t length;
+
+  begin_case("wallet pass is a read-only crew card with the payload ID");
+  length = pass_text(text, 700, false);
+  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_OK);
+  CHECK(current_card.type == CREW && current_card.read_only);
+  CHECK(current_card.data.crew.valid_until == 700);
+  CHECK(memcmp(current_card.id, pass_id, LENGTH_ID) == 0);
+
+  begin_case("wallet pass accepts Base64 padding");
+  length = pass_text(text, 701, true);
+  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_OK);
+  CHECK(current_card.data.crew.valid_until == 701);
+
+  begin_case("tampered wallet pass fails the signature like a crew card");
+  length = pass_text(text, 700, false);
+  text[10] = text[10] == 'A' ? 'B' : 'A';
+  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_SKIPPED_SECURITY);
+  CHECK(current_card.read_only);
+
+  begin_case("wallet pass with wrong length is invalid");
+  length = pass_text(text, 700, false);
+  expect_pass_rejected(text, length - 1);
+  text[length] = 'A';
+  expect_pass_rejected(text, length + 1);
+
+  begin_case("wallet pass read sends card event then removal, without touching a tag");
+  current_state.mode = CHARGE_LIST;
+  vas_outcome = VAS_PASS_READ;
+  vas_payload_length = pass_text((char *)vas_payload, 700, false);
+  CHECK(run_presentation() == 2);
+  CHECK(event_count == 2 && events[0] == CARD_DETECTED_OK && events[1] == CARD_REMOVED);
+  CHECK(page_reads == 0 && page_writes == 0 && counter_reads == 0 && increments == 0);
+
+  begin_case("VAS read without a pass sends no card events");
+  current_state.mode = CHARGE_LIST;
+  vas_outcome = VAS_DONE;
+  CHECK(run_presentation() == 2);
+  CHECK(event_count == 0);
+}
+
 int main(void) {
   test_prewrite_guards();
   test_retry_loop();
@@ -725,6 +809,7 @@ int main(void) {
   test_payload_reconciliation();
   test_every_interruption_boundary();
   test_raw_repair_snapshots();
+  test_wallet_pass();
   printf("RFID host regression tests passed: %u cases (production RFID code, ASan/UBSan).\n", cases);
   return 0;
 }

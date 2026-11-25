@@ -57,8 +57,9 @@ identify this device to the backend. Burned once with
 
 ### 2. NVS namespace `device_config`
 
-Set per device with `nvs_partition_gen.py` (or run a one-shot
-provisioning sketch). All keys are strings unless noted.
+Set per device from the gitignored `nvs_data.csv` with
+`scripts/flash_nvs_data.sh [port]` (port defaults to `idf.port`; it rewrites
+the whole partition). All keys are strings unless noted.
 
 | key             | meaning                                                  |
 |-----------------|----------------------------------------------------------|
@@ -66,11 +67,24 @@ provisioning sketch). All keys are strings unless noted.
 | `wifi_password` | WiFi password                                            |
 | `salt`          | 32-byte HMAC-SHA1 salt used for card signatures and the  |
 |                 | HTTP auth header (must match the backend's salt)         |
+| `vas_key`       | `hex2bin`, 32-byte P-256 private key for Apple Wallet    |
+|                 | passes (NFC reader key). Optional; without it the device |
+|                 | ignores Wallet passes                                    |
 | `product_list`  | int32, ID of the initially active product list           |
 | `sound_mode`    | int, 0 = silent / 1 = beep                               |
 | `order_counter` | int, last order number (auto-increments at runtime)      |
 
 Names are defined in [`main/constants.h`](./main/constants.h).
+
+`vas_key` is the private half of the pass's `nfc.encryptionPublicKey`. Get
+its hex from the PEM key file with:
+
+```sh
+openssl ec -in pass-nfc.key -outform DER | xxd -p -c 256 | cut -c15-78
+```
+
+and add `vas_key,data,hex2bin,<hex>` to `nvs_data.csv`. The boot log shows
+`VAS reader key loaded, key ID:` and the 4-byte key ID when it is picked up.
 
 The active product list and the suspended-crew-card and
 privilege-token lists arrive from the backend at runtime via

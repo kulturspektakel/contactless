@@ -10,7 +10,7 @@
 #include "stubs/sdk.h"
 
 #define MAX_STEPS 64
-#define MAX_WIRE_BYTES 128
+#define MAX_WIRE_BYTES 265 /* I2C status plus PN532_MAX_FRAMESIZ */
 
 typedef struct {
   bool read;
@@ -56,6 +56,7 @@ static void require(bool condition, const char *message) {
 /* Include the actual implementation, so its private recovery state can be
  * reset between independent cases without adding production test hooks. */
 #include "../../main/pn532.c"
+_Static_assert(MAX_WIRE_BYTES == PN532_MAX_FRAMESIZ + 1, "wire fixture size");
 
 static bool next_frame_ready(void) {
   return script_position < script_size && script[script_position].read &&
@@ -159,7 +160,11 @@ esp_err_t i2c_driver_install(i2c_port_t p, int m, int r, int t, int f) {
 esp_err_t i2c_set_timeout(i2c_port_t p, int t) { (void)p; (void)t; return ESP_OK; }
 esp_err_t gpio_config(const gpio_config_t *c) { (void)c; return ESP_OK; }
 esp_err_t gpio_set_level(int p, int l) { (void)p; (void)l; return ESP_OK; }
-int gpio_get_level(int pin) { require(pin == IRQ_PIN, "unexpected GPIO read"); return !next_frame_ready(); }
+int gpio_get_level(int pin) {
+  if (pin == SDA_PIN || pin == SCL_PIN) return 1; /* idle bus, read for diagnostics */
+  require(pin == IRQ_PIN, "unexpected GPIO read");
+  return !next_frame_ready();
+}
 esp_err_t gpio_install_isr_service(int f) { (void)f; return ESP_OK; }
 esp_err_t gpio_isr_handler_add(int p, void (*h)(void *), void *a) {
   (void)p; (void)h; (void)a; return ESP_OK;
@@ -257,9 +262,10 @@ static void fix_response_checksum(wire_step_t *step) {
   frame[5 + frame[3]] = (uint8_t)-sum;
 }
 
-static wire_step_t *expect_response(uint8_t response, const uint8_t *data, size_t size) {
+static wire_step_t *expect_response_read(uint8_t response, const uint8_t *data, size_t size,
+                                         size_t read_size) {
   wire_step_t *step = add_step(true);
-  step->size = 65; /* I2C status plus the bounded, complete response read. */
+  step->size = read_size;
   memset(step->bytes, 0xEE, step->size);
   step->bytes[0] = 1;
   uint8_t *frame = step->bytes + 1;
@@ -275,11 +281,23 @@ static wire_step_t *expect_response(uint8_t response, const uint8_t *data, size_
   return step;
 }
 
+static wire_step_t *expect_response(uint8_t response, const uint8_t *data, size_t size) {
+  /* I2C status plus the bounded, complete response read. */
+  return expect_response_read(response, data, size, 65);
+}
+
 static wire_step_t *expect_exchange(const uint8_t *command, size_t command_size,
                                     const uint8_t *data, size_t data_size) {
   expect_command(command, command_size);
   expect_ack();
   return expect_response(command[0] + 1, data, data_size);
+}
+
+static wire_step_t *expect_short_exchange(const uint8_t *command, size_t command_size,
+                                          const uint8_t *data, size_t data_size) {
+  expect_command(command, command_size);
+  expect_ack();
+  return expect_response_read(command[0] + 1, data, data_size, PN532_STATUS_READ_LEN + 1);
 }
 
 static const uint8_t page_data[] = {0x11, 0x22, 0x33, 0x44};
@@ -758,6 +776,75 @@ static void test_startup_and_selection(void) {
   }
 }
 
+static void test_iso_dep(void) {
+  static const uint8_t select_command[] = {0x4A, 1, 0};
+  /* iPhone-style target: random 4-byte UID, SAK 0x20 (ISO-DEP), then ATS. */
+  static const uint8_t phone[] = {1, 1, 0, 0x04, 0x20, 4, 0x08, 0x11, 0x22, 0x33,
+                                  0x06, 0x77, 0x80, 0x02, 0x80, 0x00};
+  uint8_t uid[7];
+  uint8_t uid_size;
+
+  begin_case("SAK of ISO-DEP target is recorded");
+  expect_exchange(select_command, sizeof(select_command), phone, sizeof(phone));
+  require(iso14443a_read_passive_target_id(0, uid, &uid_size, 1000), "phone UID rejected");
+  require(uid_size == 4 && iso14443a_last_sak() == 0x20, "SAK not recorded");
+  finish_case();
+
+  static const uint8_t framing_command[] = {0x08, 0x63, 0x02, 0x00, 0x63, 0x03, 0x00,
+                                            0x63, 0x3D, 0x00};
+  static const uint8_t ecp_command[] = {0x42, 0x6A, 0x01, 0x00, 0x00, 0x02, 0xE4, 0xD2};
+  begin_case("unanswered raw frame is not an error");
+  const uint8_t timeout[] = {0x01};
+  expect_short_exchange(framing_command, sizeof(framing_command), status_ok, 0);
+  expect_short_exchange(ecp_command, sizeof(ecp_command), timeout, sizeof(timeout));
+  require(iso14443a_send_raw_frame(ecp_command + 1, sizeof(ecp_command) - 1), "ECP timeout rejected");
+  finish_case();
+
+  begin_case("raw frame rejected on transmission error");
+  const uint8_t error[] = {0x27};
+  expect_short_exchange(framing_command, sizeof(framing_command), status_ok, 0);
+  expect_short_exchange(ecp_command, sizeof(ecp_command), error, sizeof(error));
+  require(!iso14443a_send_raw_frame(ecp_command + 1, sizeof(ecp_command) - 1), "ECP error accepted");
+  finish_case();
+
+  begin_case("raw frame not sent when framing setup fails");
+  expect_short_exchange(framing_command, sizeof(framing_command), error, sizeof(error));
+  require(!iso14443a_send_raw_frame(ecp_command + 1, sizeof(ecp_command) - 1),
+          "ECP sent with unknown framing");
+  finish_case();
+
+  static const uint8_t apdu[] = {0x00, 0xA4, 0x04, 0x00};
+  static const uint8_t apdu_command[] = {0x40, 1, 0x00, 0xA4, 0x04, 0x00};
+  uint8_t data[1 + 200];
+  data[0] = 0;
+  for (size_t i = 1; i < sizeof(data); i++) data[i] = (uint8_t)i;
+  uint8_t response[256];
+  uint16_t response_size;
+
+  begin_case("APDU response larger than a command frame");
+  _inListedTag = 1;
+  response_size = sizeof(response);
+  expect_command(apdu_command, sizeof(apdu_command));
+  expect_ack();
+  expect_response_read(0x41, data, sizeof(data), PN532_MAX_FRAMESIZ + 1);
+  require(iso14443a_in_data_exchange(apdu, sizeof(apdu), response, &response_size),
+          "large APDU response rejected");
+  require(response_size == 200 && memcmp(response, data + 1, 200) == 0,
+          "large APDU response decoded incorrectly");
+  finish_case();
+
+  begin_case("APDU response larger than caller buffer preserves output");
+  memset(response, 0xA5, sizeof(response));
+  response_size = 100;
+  expect_command(apdu_command, sizeof(apdu_command));
+  expect_ack();
+  expect_response_read(0x41, data, sizeof(data), PN532_MAX_FRAMESIZ + 1);
+  require(!iso14443a_in_data_exchange(apdu, sizeof(apdu), response, &response_size),
+          "oversized APDU response accepted");
+  require(response_size == 100 && response[0] == 0xA5, "rejected response changed output");
+  finish_case();
+}
+
 static void test_deselect_and_autopoll(void) {
   static const uint8_t deselect_command[] = {0x44, 0};
   static const uint8_t poll_command[] = {0x60, 1, 1, 0};
@@ -845,6 +932,7 @@ int main(void) {
   test_resynchronization();
   test_startup_and_selection();
   test_deselect_and_autopoll();
+  test_iso_dep();
   test_classic_smoke();
   printf("PN532 host regression tests passed: %u cases (production driver, ASan/UBSan).\n",
          cases_run);
