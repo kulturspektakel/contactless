@@ -615,7 +615,16 @@ bool iso14443a_in_data_exchange(
   pn532_packetbuffer[1] = _inListedTag;
   memcpy(pn532_packetbuffer + 2, send, send_len);
   int length = pn532_exchange_sized(send_len + 2, I2C_READ_TIMEOUT, PN532_MAX_FRAMESIZ);
-  if (length < 1 || pn532_packetbuffer[7] != 0 || length - 1 > *response_len) {
+  if (length < 1) {
+    ESP_LOGE(TAG, "InDataExchange: no PN532 response (%d)", length);
+    return false;
+  }
+  if (pn532_packetbuffer[7] != 0 || length - 1 > *response_len) {
+    // PN532 status: 0x01 the card didn't answer, 0x02 CRC error, 0x27 no
+    // usable target (e.g. after the card was lost).
+    ESP_LOGW(
+        TAG, "InDataExchange: PN532 status 0x%02X, %d bytes", pn532_packetbuffer[7], length - 1
+    );
     return false;
   }
   memcpy(response, pn532_packetbuffer + 8, length - 1);

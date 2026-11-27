@@ -181,8 +181,19 @@ static int transceive(
 
   uint8_t buffer[RESPONSE_SIZE + 2];
   uint16_t buffer_length = sizeof(buffer);
-  if (!iso14443a_in_data_exchange(apdu, apdu_length, buffer, &buffer_length) || buffer_length < 2 ||
-      buffer[buffer_length - 2] != 0x91 || buffer_length - 2 > *response_length) {
+  if (!iso14443a_in_data_exchange(apdu, apdu_length, buffer, &buffer_length) || buffer_length < 2) {
+    ESP_LOGE(TAG, "Command %02X: no response", cmd);
+    return STATUS_FAILED;
+  }
+  if (buffer[buffer_length - 2] != 0x91 || buffer_length - 2 > *response_length) {
+    ESP_LOGE(
+        TAG,
+        "Command %02X: unexpected response (SW %02X%02X, %u bytes)",
+        cmd,
+        buffer[buffer_length - 2],
+        buffer[buffer_length - 1],
+        (unsigned)buffer_length
+    );
     return STATUS_FAILED;
   }
   *response_length = buffer_length - 2;
@@ -198,8 +209,15 @@ static bool select_ndef_application(void) {
   };
   uint8_t response[2];
   uint16_t length = sizeof(response);
-  return iso14443a_in_data_exchange(SELECT, sizeof(SELECT), response, &length) && length == 2 &&
-         response[0] == 0x90 && response[1] == 0x00;
+  if (!iso14443a_in_data_exchange(SELECT, sizeof(SELECT), response, &length) || length != 2) {
+    ESP_LOGI(TAG, "SELECT NDEF application: no response");
+    return false;
+  }
+  if (response[0] != 0x90 || response[1] != 0x00) {
+    ESP_LOGI(TAG, "No NDEF application (SW %02X%02X)", response[0], response[1]);
+    return false;
+  }
+  return true;
 }
 
 // GetVersion (§10.5.2). True for an NTAG 424 DNA (incl. TagTamper); uid
@@ -214,6 +232,10 @@ static bool read_version(uint8_t uid[LENGTH_ID]) {
   // NXP, NTAG, HW 3.x, 256 B storage, ISO/IEC 14443-4
   bool is_ntag424 =
       part[0] == 0x04 && part[1] == 0x04 && part[3] == 0x30 && part[5] == 0x11 && part[6] == 0x05;
+  if (!is_ntag424) {
+    ESP_LOGI(TAG, "Not an NTAG 424 DNA, hardware version:");
+    ESP_LOG_BUFFER_HEX(TAG, part, length);
+  }
   length = sizeof(part);
   if (transceive(CMD_ADDITIONAL_FRAME, NULL, 0, part, &length) != STATUS_ADDITIONAL_FRAME) {
     return false;
@@ -487,8 +509,15 @@ static bool change_key(session_t* session, uint8_t key_no, const uint8_t new_key
 // Selects the card and checks that it is an NTAG 424 DNA with the given UID.
 static bool select_card(const uint8_t uid[LENGTH_ID]) {
   uint8_t version_uid[LENGTH_ID];
-  return select_ndef_application() && read_version(version_uid) &&
-         memcmp(version_uid, uid, LENGTH_ID) == 0;
+  if (!select_ndef_application() || !read_version(version_uid)) {
+    return false;
+  }
+  if (memcmp(version_uid, uid, LENGTH_ID) != 0) {
+    ESP_LOGE(TAG, "UID from GetVersion differs from the polled UID:");
+    ESP_LOG_BUFFER_HEX(TAG, version_uid, LENGTH_ID);
+    return false;
+  }
+  return true;
 }
 
 static int authenticate_derived(session_t* session, const uint8_t uid[LENGTH_ID], uint8_t key_no) {

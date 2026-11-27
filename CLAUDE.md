@@ -285,6 +285,15 @@ SDM. Section numbers below refer to the NT4H2421Gx datasheet, Rev. 3.0.
   versions show which keys are already changed.
 - Never enable LRP or Random ID (`SetConfiguration`): both are irreversible,
   and Random ID hides the UID the keys are derived from.
+- **Small 424 stickers don't work with this reader.** First hardware test
+  (2026-11-27): small sticker tags are only detected lying flat on the
+  antenna, answer a few commands (even AES auth succeeds) and then go silent
+  after 0.3–1 s — PN532 status `0x01` on every further exchange, while the
+  tag is still there. Phones read the same tags fine. The PN532's card-sized
+  loop antenna couples too weakly to power a 424 through a session; EV1
+  cards draw less and are card-sized. Look at coupling/field (tag size,
+  placement over the antenna trace, PN532 supply voltage, antenna tuning)
+  before suspecting the protocol code.
 
 ## Protobuf / nanopb
 
