@@ -44,9 +44,11 @@ static QueueHandle_t IRQQueue = NULL;
 #define MIFARE_LEVEL ESP_LOG_VERBOSE
 #define CONFIG_ENABLE_IRQ_ISR
 
-// Commands and ordinary responses stay within 64 bytes. Only ISO-DEP APDU
-// responses read a full normal information frame (LEN <= 255).
+// Ordinary responses stay within 64 bytes. Only ISO-DEP APDU responses read a
+// full normal information frame (LEN <= 255). Commands carrying an APDU (an
+// NTAG 424 MAC'd write is ~64 bytes) may use up to PN532_MAX_CMDLEN.
 #define PN532_PACKBUFFSIZ 64
+#define PN532_MAX_CMDLEN 128
 #define PN532_MAX_FRAMESIZ 264
 #define PN532_STATUS_READ_LEN 16
 uint8_t pn532_packetbuffer[PN532_MAX_FRAMESIZ];
@@ -106,10 +108,10 @@ static bool pn532_write_frame(const uint8_t* frame, size_t length) {
 }
 
 static bool writecommand(const uint8_t* cmd, uint8_t cmdlen) {
-  if (cmdlen == 0 || cmdlen > PN532_PACKBUFFSIZ) {
+  if (cmdlen == 0 || cmdlen > PN532_MAX_CMDLEN) {
     return false;
   }
-  uint8_t frame[PN532_PACKBUFFSIZ + 8] = {0x00, 0x00, 0xFF};
+  uint8_t frame[PN532_MAX_CMDLEN + 8] = {0x00, 0x00, 0xFF};
   frame[3] = cmdlen + 1;
   frame[4] = (uint8_t)-frame[3];
   frame[5] = PN532_HOSTTOPN532;
@@ -606,7 +608,7 @@ bool iso14443a_in_data_exchange(
     uint8_t* response,
     uint16_t* response_len
 ) {
-  if (send_len > PN532_PACKBUFFSIZ - 2) {
+  if (send_len > PN532_MAX_CMDLEN - 2) {
     return false;
   }
   pn532_packetbuffer[0] = PN532_COMMAND_INDATAEXCHANGE;

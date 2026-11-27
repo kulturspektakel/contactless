@@ -6,6 +6,7 @@
 #define NVS_PRODUCT_LIST "product_list"
 #define NVS_SALT "salt"
 #define NVS_VAS_KEY "vas_key"
+#define NVS_NTAG424_KEY "ntag_key"
 #define NVS_SOUND_MODE "sound_mode"
 #define NVS_ORDER_COUNTER "order_counter"
 

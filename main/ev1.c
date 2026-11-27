@@ -10,7 +10,7 @@
 #define MUTABLE_IMAGE_OFFSET 12  // Pages 11–14; pages 8–10 never change in a payment.
 
 _Static_assert(
-    sizeof(((ultralight_card_info_t*)0)->raw_payload) == CARD_IMAGE_LENGTH,
+    sizeof(((card_info_t*)0)->raw_payload) == CARD_IMAGE_LENGTH,
     "Raw card snapshot must cover pages 8 through 14"
 );
 
@@ -26,7 +26,7 @@ static void calculate_password(uint8_t* uid, uint8_t* password, uint8_t* pack) {
 }
 
 static bool authenticate_and_validate_pack(
-    ultralight_card_info_t* card,
+    card_info_t* card,
     bool is_initilization,
     bool is_uninitialized
 ) {
@@ -67,7 +67,7 @@ static bool authenticate_and_validate_pack(
 static bool regular_payload_matches_pending(
     const uint8_t* observed,
     const uint8_t* intended,
-    const ultralight_card_info_t* baseline,
+    const card_info_t* baseline,
     uint16_t physical_counter
 ) {
   if (memcmp(observed, intended, CARD_IMAGE_LENGTH) == 0) {
@@ -103,8 +103,8 @@ static bool regular_payload_matches_pending(
   return false;
 }
 
-event_t ev1_read_card(byte_array_t* uid) {
-  ultralight_card_info_t new_card = {0};
+event_t ev1_read_card(byte_array_t* uid, card_info_t* card) {
+  card_info_t new_card = {0};
   memcpy(new_card.id, uid->bytes, LENGTH_ID);
 
   // read /$$/ prefix and payload
@@ -120,14 +120,20 @@ event_t ev1_read_card(byte_array_t* uid) {
   char zeros[sizeof(data)] = {0};
   if (memcmp(data, zeros, sizeof(data)) == 0) {
     ESP_LOGI(RFID_TASK, "Card is empty");
-    current_card = new_card;
+    *card = new_card;
     return CARD_DETECTED_UNINITIALIZED;
   }
 
-  return parse_card(data, new_card);
+  // Regular cards count payments in hardware counter 0.
+  uint16_t counter;
+  bool regular = memcmp(data, "/$$/", 4) == 0;
+  if (regular && !mfu_read_counter(0, &counter)) {
+    return CARD_DETECTED_NOT_READABLE;
+  }
+  return parse_card(data, new_card, regular ? &counter : NULL, card);
 }
 
-bool ev1_write_card(ultralight_card_info_t* card, const ultralight_card_info_t* baseline) {
+bool ev1_write_card(card_info_t* card, const card_info_t* baseline) {
   if (card->type == REGULAR &&
       (baseline->type != REGULAR || !baseline->raw_payload_valid ||
        memcmp(card->id, baseline->id, LENGTH_ID) != 0 ||
@@ -137,7 +143,7 @@ bool ev1_write_card(ultralight_card_info_t* card, const ultralight_card_info_t* 
   }
 
   // A card can disappear or change between immediate retries. Confirm identity
-  // again before authentication, rather than relying on the cached current_card.
+  // again before authentication, rather than relying on the cached read.
   byte_array_t uid = {0};
   if (!iso14443a_read_passive_target_id(
           PN532_MIFARE_ISO14443A, uid.bytes, &uid.length, I2C_READ_TIMEOUT
@@ -217,7 +223,7 @@ bool ev1_write_card(ultralight_card_info_t* card, const ultralight_card_info_t* 
   return true;
 }
 
-bool ev1_initialize_card(ultralight_card_info_t* card, bool is_uninitialized) {
+bool ev1_initialize_card(card_info_t* card, bool is_uninitialized) {
   if (!authenticate_and_validate_pack(card, true, is_uninitialized)) {
     return false;
   }

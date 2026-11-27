@@ -87,11 +87,15 @@ typedef struct {
   uint8_t current_index;
 } product_selection_t;
 
-typedef enum { REGULAR, CREW } ultralight_card_type_t;
+typedef enum { REGULAR, CREW } card_type_t;
+
+// NTAG 424 DNA cards are regular cards only.
+typedef enum { CHIP_ULTRALIGHT_EV1, CHIP_NTAG424 } card_chip_t;
 
 typedef struct {
   uint8_t id[7];
-  ultralight_card_type_t type;
+  card_type_t type;
+  card_chip_t chip;
   uint8_t signature[5];
   // Read metadata only: exact pages 8–14, before Base64 normalization. The
   // data_before_write copy retains the originally authorized recovery baseline.
@@ -109,7 +113,7 @@ typedef struct {
       uint16_t valid_until
     } crew;
   } data;
-} ultralight_card_info_t;
+} card_info_t;
 
 typedef enum {
   NONE,
@@ -132,8 +136,8 @@ typedef struct {
   product_selection_t product_selection;
   LogMessage_CardTransaction_TransactionType transaction_type;
   int manual_amount;
-  ultralight_card_info_t data_to_write;
-  ultralight_card_info_t data_before_write;
+  card_info_t data_to_write;
+  card_info_t data_before_write;
   card_error_t card_error;
   int64_t expected_bootup_time;
   uint8_t menu_index;

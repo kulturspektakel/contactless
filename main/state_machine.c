@@ -472,14 +472,14 @@ static mode_type product_list(event_t event) {
 static mode_type charge_without_card(event_t event) {
   switch (event) {
     case KEY_1:
-      current_card = (ultralight_card_info_t){0};
+      current_card = (card_info_t){0};
       return charge_without_card_was_successful(LogMessage_Order_PaymentMethod_VOUCHER);
     case KEY_2:
-      current_card = (ultralight_card_info_t){0};
+      current_card = (card_info_t){0};
       return charge_without_card_was_successful(LogMessage_Order_PaymentMethod_CASH);
     // FREE_CREW ("Intern") disabled for now — only voucher + cash offered
     // case KEY_3:
-    //   current_card = (ultralight_card_info_t){0};
+    //   current_card = (card_info_t){0};
     //   return charge_without_card_was_successful(LogMessage_Order_PaymentMethod_FREE_CREW);
 
     case KEY_STAR:
@@ -862,6 +862,11 @@ static mode_type initialize_card(event_t event) {
     case CARD_DETECTED_UNINITIALIZED:
     case CARD_DETECTED_OK:
     case CARD_DETECTED_SKIPPED_SECURITY:
+      if (current_state.is_privileged && current_card.chip == CHIP_NTAG424) {
+        // Crew init ignores NTAG 424 cards: they are regular cards only, and
+        // re-initializing one here would wipe its balance.
+        break;
+      }
       uint16_t valid_until = current_state.data_to_write.data.crew.valid_until;
       current_state.data_to_write = current_card;
       if (event == CARD_DETECTED_UNINITIALIZED) {
@@ -872,6 +877,10 @@ static mode_type initialize_card(event_t event) {
       } else if (current_state.data_to_write.type == REGULAR) {
         current_state.data_to_write.data.regular.balance = 0;
         current_state.data_to_write.data.regular.deposit = 0;
+        if (current_card.chip == CHIP_NTAG424 && event != CARD_DETECTED_UNINITIALIZED) {
+          // The payload counter is the card's only counter; keep it rising.
+          current_state.data_to_write.data.regular.counter++;
+        }
       } else {
         return MAIN_FATAL;
       }

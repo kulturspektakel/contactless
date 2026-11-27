@@ -69,10 +69,20 @@ after any defaults change.
 - `main/pn532.c` — PN532 driver (I²C).
 - `main/rfid.c` — RFID task: poll loop, write retry/verify loop, and the
   chip-independent card format (Base64 payload, signature, `parse_card`),
-  declared in `rfid.h` for the chip drivers.
+  declared in `rfid.h` for the chip drivers. The loop never names a chip:
+  `read_card` / `initialize_card` / `write_card` dispatch to a driver (reads
+  by SAK, init/write by the `chip` the read recorded), and
+  `handle_wallet_pass` handles VAS phones. Drivers fill the `card_info_t`
+  they are passed and never touch `current_card`; only the RFID task
+  assigns it.
 - `main/ev1.c` — Mifare Ultralight EV1 chip driver: password/PACK, page
   layout, hardware counter, init, and the payment-write reconciliation.
   Chip-specific code goes in its driver, not in `rfid.c`.
+- `main/ntag424.c` — NTAG 424 DNA chip driver (regular cards only): AES
+  auth, secure messaging, init, authenticated read. `rfid.c` sends ISO-DEP
+  targets (SAK `0x20`) that aren't presenting a VAS pass here; see "NTAG 424
+  DNA cards" below. Payments on 424 cards aren't implemented yet — the RFID
+  task fails `WRITE_CARD` for them.
 - `main/vas.c` — Apple VAS (Wallet NFC pass) reader: ECP frame, SELECT
   `OSE.VAS.01`, GET VAS DATA, ECDH + AES-GCM decrypt. Pass type ID
   (`pass.de.kulturspektakel.crew`) is hard-coded; the reader private key is
@@ -240,6 +250,41 @@ isn't a concern.
 The `valid_until` value is also part of the per-card signature
 (`main/rfid.c`, `OFFSET_VAILD_UNTIL`/`LENGTH_VAILD_UNTIL`), so changing
 how it's computed breaks signature verification on existing cards.
+
+## NTAG 424 DNA cards
+
+New regular cards (never crew; crew init ignores them) are NTAG 424 DNA,
+alongside the EV1 cards. The NDEF file holds the exact same URL and card
+image as an EV1 card, so phones and the website see no difference. No SUN /
+SDM. Section numbers below refer to the NT4H2421Gx datasheet, Rev. 3.0.
+
+- **Keys.** All five AES keys are derived per card (AN10922) from one master
+  key, NVS `device_config/ntag_key` (16-byte blob, never in the repo; the
+  same on every terminal — without it, initialized cards can't be written
+  again). Key 0: init only (keys, file settings). Key 1: every read/write of
+  the card image. Permissions follow the key *slot* authenticated with, so
+  payment code that only uses Key 1 can't change keys or settings. Our key
+  version is `0x01`; factory keys are all zero with version `0x00`.
+- **Never probe keys by trying to authenticate.** Failed auths count towards
+  a lockout, and a locked Key 0 can't be recovered (§9). Blank vs. ours is
+  decided by unauthenticated `GetKeyVersion(0)`.
+- **NDEF file access:** Read free (phones), Write Key 0, ReadWrite Key 1,
+  Change Key 0, CommMode.MAC. Because Key 1 satisfies ReadWrite, a terminal
+  authenticated with it gets MAC'd reads (§8.2.3.3) — the balance it charges
+  against comes from that card in that session.
+- **Atomic writes.** A single-frame `WriteData` ≤ 128 bytes is tear-proof
+  (§8.6): the card has the old image or the new one. The whole 43-byte NDEF
+  message goes in one unchained frame (~64-byte APDU, hence
+  `PN532_MAX_CMDLEN`); don't split it or let it chain.
+- **Counter.** No hardware counter; the payload's counter field is the
+  card's counter (the driver passes no `hardware_counter` to
+  `parse_card`). Re-initializing a 424 increments it.
+- **Init order** (`personalize()`): auth Key 0 (factory) → file settings →
+  write NDEF → keys 1–4 → Key 0 last. A card whose Key 0 is still factory
+  reads as blank, so an interrupted init resumes on the next tap; key
+  versions show which keys are already changed.
+- Never enable LRP or Random ID (`SetConfiguration`): both are irreversible,
+  and Random ID hides the UID the keys are derived from.
 
 ## Protobuf / nanopb
 
