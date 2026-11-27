@@ -248,7 +248,7 @@ bool ev1_initialize_card(ultralight_card_info_t* card, bool is_uninitialized) {
     }
   }
 
-  uint8_t write_data[PAYLOAD_BASE64_LENGTH + 1];
+  uint8_t write_data[PAYLOAD_BASE64_LENGTH + 2];  // padding + terminator
   if (card->type == REGULAR) {
     regular_card_payload(card, write_data);
   } else if (card->type == CREW) {
@@ -257,7 +257,7 @@ bool ev1_initialize_card(ultralight_card_info_t* card, bool is_uninitialized) {
     ESP_LOGE(RFID_TASK, "Invalid card type");
     return false;
   }
-  for (size_t i = 0; i < sizeof(write_data) / 4; i++) {
+  for (size_t i = 0; i < (PAYLOAD_BASE64_LENGTH + 1) / 4; i++) {
     if (!mfu_write_page(i + 9, &write_data[4 * i])) {
       ESP_LOGE(RFID_TASK, "Writing payload failed at page %d", i);
       return false;

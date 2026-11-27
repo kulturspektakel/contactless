@@ -29,6 +29,7 @@ extern ultralight_card_info_t current_card;
 // Decodes and verifies a card image. Sets current_card once the payload is
 // decoded, even if verification fails.
 event_t parse_card(uint8_t data[CARD_IMAGE_LENGTH], ultralight_card_info_t new_card);
+// write_data receives PAYLOAD_BASE64_LENGTH characters, 0xFE and a terminator.
 bool regular_card_payload(ultralight_card_info_t* card, uint8_t* write_data);
 bool crew_card_payload(ultralight_card_info_t* card, uint8_t* write_data);
 bool regular_payload_has_valid_signature(const uint8_t* raw, const uint8_t* uid);
