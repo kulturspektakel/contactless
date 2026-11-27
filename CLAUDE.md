@@ -66,8 +66,13 @@ after any defaults change.
   timer, low-battery handling.
 - `main/event_group.h` — startup gating bits (incl. the `INITIAL_FETCH_DONE`
   gate referenced below).
-- `main/rfid.c`, `main/pn532.c` — PN532 driver (I²C) and Mifare Ultralight
-  tag handling.
+- `main/pn532.c` — PN532 driver (I²C).
+- `main/rfid.c` — RFID task: poll loop, write retry/verify loop, and the
+  chip-independent card format (Base64 payload, signature, `parse_card`),
+  declared in `rfid.h` for the chip drivers.
+- `main/ev1.c` — Mifare Ultralight EV1 chip driver: password/PACK, page
+  layout, hardware counter, init, and the payment-write reconciliation.
+  Chip-specific code goes in its driver, not in `rfid.c`.
 - `main/vas.c` — Apple VAS (Wallet NFC pass) reader: ECP frame, SELECT
   `OSE.VAS.01`, GET VAS DATA, ECDH + AES-GCM decrypt. Pass type ID
   (`pass.de.kulturspektakel.crew`) is hard-coded; the reader private key is
