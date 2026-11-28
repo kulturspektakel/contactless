@@ -6,7 +6,7 @@ Run from the repository root with Clang available:
 sh tests/rfid/run.sh
 ```
 
-The harness includes the actual `main/rfid.c`, its payload builders, card reader,
+The harness includes the actual `main/rfid.c` and `main/ev1.c`, its payload builders, card reader,
 writer, and three-attempt task loop. It uses the real application state and
 nanopb structures. A stateful mock tag supplies UID, pages, authentication, and
 counter operations; fault hooks model partial page writes, failed fresh reads,

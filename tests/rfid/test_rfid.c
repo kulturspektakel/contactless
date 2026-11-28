@@ -6,6 +6,7 @@
 #include <string.h>
 #include "sdk.h"
 #include "../../main/rfid.c"
+#include "../../main/ev1.c"
 
 state_t current_state;
 EventGroupHandle_t event_group;
@@ -38,7 +39,7 @@ static uint8_t vas_payload[VAS_PAYLOAD_SIZE];
 static size_t vas_payload_length;
 static jmp_buf task_exit;
 static bool in_task;
-static void put_card_payload(const ultralight_card_info_t *card);
+static void put_card_payload(const card_info_t *card);
 
 #define CHECK(expression) do { \
   if (!(expression)) { \
@@ -147,7 +148,7 @@ bool mfu_read_page(uint8_t page, uint8_t *buffer, uint8_t size) {
   }
   if (substitute_counter_readback && increments > 0 && page == 8) {
     substitute_counter_readback = false;
-    ultralight_card_info_t replacement = current_state.data_to_write;
+    card_info_t replacement = current_state.data_to_write;
     physical_counter = ++replacement.data.regular.counter;
     put_card_payload(&replacement);
   }
@@ -201,6 +202,21 @@ vas_result_t vas_read(uint8_t payload[VAS_PAYLOAD_SIZE], size_t *payload_length)
   *payload_length = vas_payload_length;
   return vas_outcome;
 }
+// Only Ultralight EV1 tags here: SAK 0x00 routes reads to ev1.c.
+uint8_t iso14443a_last_sak(void) { return 0x00; }
+void ntag424_load_key(void) {}
+event_t ntag424_read_card(byte_array_t *uid, card_info_t *card) {
+  (void)uid;
+  (void)card;
+  CHECK(!"NTAG 424 driver reached");
+  return CARD_DETECTED_NOT_READABLE;
+}
+bool ntag424_initialize_card(card_info_t *card, bool is_uninitialized) {
+  (void)card;
+  (void)is_uninitialized;
+  CHECK(!"NTAG 424 driver reached");
+  return false;
+}
 bool iso14443a_read_passive_target_id(uint8_t baud, uint8_t *uid, uint8_t *length,
                                      uint16_t timeout) {
   (void)baud;
@@ -247,9 +263,9 @@ void trigger_event(event_t event) {
   }
 }
 
-static void put_card_payload(const ultralight_card_info_t *card) {
+static void put_card_payload(const card_info_t *card) {
   uint8_t encoded[PAYLOAD_BASE64_LENGTH + 2];
-  ultralight_card_info_t copy = *card;
+  card_info_t copy = *card;
   CHECK(card->type == REGULAR ? regular_card_payload(&copy, encoded)
                              : crew_card_payload(&copy, encoded));
   memcpy(tag_pages[8], card->type == REGULAR ? "/$$/" : "/$c/", 4);
@@ -260,7 +276,7 @@ static void put_card_payload(const ultralight_card_info_t *card) {
 static void save_baseline(event_t expected_status) {
   byte_array_t uid = {.length = LENGTH_ID};
   memcpy(uid.bytes, selected_uid, LENGTH_ID);
-  CHECK(read_card(&uid) == expected_status);
+  CHECK(read_card(&uid, &current_card) == expected_status);
   current_state.data_before_write = current_card;
   counter_reads = page_reads = 0;
 }
@@ -339,7 +355,7 @@ static void target_image(uint8_t image[28]) {
 
 static void expect_rejected_without_mutation(void) {
   uint8_t before[sizeof(tag_pages)];
-  ultralight_card_info_t saved_baseline = current_state.data_before_write;
+  card_info_t saved_baseline = current_state.data_before_write;
   memcpy(before, tag_pages, sizeof(before));
   CHECK(!attempt_write());
   CHECK(page_writes == 0 && increment_requests == 0 && increments == 0);
@@ -585,7 +601,7 @@ static void test_payload_reconciliation(void) {
     char name[120];
     snprintf(name, sizeof(name), "valid unrelated balance at allowed counter %u is not overwritten", counter);
     begin_case(name);
-    ultralight_card_info_t unrelated = current_state.data_to_write;
+    card_info_t unrelated = current_state.data_to_write;
     unrelated.data.regular.counter = counter;
     unrelated.data.regular.balance = 900;
     physical_counter = counter;
@@ -727,8 +743,8 @@ static void test_raw_repair_snapshots(void) {
   check_target_payload();
 
   begin_case("unrelated same-counter card is not adopted as baseline on repeated presentation");
-  ultralight_card_info_t saved_baseline = current_state.data_before_write;
-  ultralight_card_info_t unrelated = current_state.data_to_write;
+  card_info_t saved_baseline = current_state.data_before_write;
+  card_info_t unrelated = current_state.data_to_write;
   unrelated.data.regular.balance = 900;
   physical_counter = 41;
   put_card_payload(&unrelated);
@@ -743,7 +759,7 @@ static const uint8_t pass_id[LENGTH_ID] = {0x77, 1, 2, 3, 4, 5, 6};
 
 /* Base64 payload of a crew card with pass_id, as the backend puts it in a pass. */
 static size_t pass_text(char *text, uint16_t valid_until, bool padded) {
-  ultralight_card_info_t pass_card = {.type = CREW};
+  card_info_t pass_card = {.type = CREW};
   memcpy(pass_card.id, pass_id, LENGTH_ID);
   pass_card.data.crew.valid_until = valid_until;
   put_card_payload(&pass_card);
@@ -754,8 +770,8 @@ static size_t pass_text(char *text, uint16_t valid_until, bool padded) {
 }
 
 static void expect_pass_rejected(const char *text, size_t length) {
-  ultralight_card_info_t before = current_card;
-  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_INVALID);
+  card_info_t before = current_card;
+  CHECK(read_wallet_pass((const uint8_t *)text, length, &current_card) == CARD_DETECTED_INVALID);
   CHECK(memcmp(&before, &current_card, sizeof(before)) == 0);
 }
 
@@ -765,20 +781,20 @@ static void test_wallet_pass(void) {
 
   begin_case("wallet pass is a read-only crew card with the payload ID");
   length = pass_text(text, 700, false);
-  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_OK);
+  CHECK(read_wallet_pass((const uint8_t *)text, length, &current_card) == CARD_DETECTED_OK);
   CHECK(current_card.type == CREW && current_card.read_only);
   CHECK(current_card.data.crew.valid_until == 700);
   CHECK(memcmp(current_card.id, pass_id, LENGTH_ID) == 0);
 
   begin_case("wallet pass accepts Base64 padding");
   length = pass_text(text, 701, true);
-  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_OK);
+  CHECK(read_wallet_pass((const uint8_t *)text, length, &current_card) == CARD_DETECTED_OK);
   CHECK(current_card.data.crew.valid_until == 701);
 
   begin_case("tampered wallet pass fails the signature like a crew card");
   length = pass_text(text, 700, false);
   text[10] = text[10] == 'A' ? 'B' : 'A';
-  CHECK(read_wallet_pass((const uint8_t *)text, length) == CARD_DETECTED_SKIPPED_SECURITY);
+  CHECK(read_wallet_pass((const uint8_t *)text, length, &current_card) == CARD_DETECTED_SKIPPED_SECURITY);
   CHECK(current_card.read_only);
 
   begin_case("wallet pass with wrong length is invalid");
