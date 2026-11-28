@@ -71,10 +71,11 @@ power cycle did.
 
 ## Host tests
 
-`tests/rfid` and `tests/pn532` (run `sh tests/rfid/run.sh` /
-`sh tests/pn532/run.sh`) cover the EV1 path and the PN532 driver and pass
-after the 424 changes; the RFID suite stubs the 424 driver. The 424 driver
-itself was checked against the NXP AN12196 worked examples (auth, session
-keys, MAC, encrypted ChangeFileSettings/ChangeKey, CRC32) and a simulated
-card enforcing the datasheet's access rules, in a harness that is not yet
-part of the repo.
+- [`tests/ntag424`](../tests/ntag424/README.md) (`sh tests/ntag424/run.sh`,
+  needs a host mbedtls 3.x) checks the 424 driver against the NXP AN12196
+  worked examples (auth, session keys, MAC, encrypted ChangeFileSettings /
+  ChangeKey, CRC32) and runs the init/read flows against a simulated tag
+  that enforces the datasheet's access rules. Extend it with the payment
+  write when that lands.
+- `tests/rfid` and `tests/pn532` cover the EV1 path and the PN532 driver;
+  the RFID suite stubs the 424 driver.
