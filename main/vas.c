@@ -363,6 +363,11 @@ vas_result_t vas_read(uint8_t payload[VAS_PAYLOAD_SIZE], size_t* payload_length)
   uint16_t response_length = sizeof(response);
   uint16_t status_word =
       vas_transceive(SELECT_OSE_VAS, sizeof(SELECT_OSE_VAS), response, &response_length);
+  if (status_word == 0) {
+    // No answer at all: the phone moved away (it may come straight back).
+    ESP_LOGW(TAG, "No answer to SELECT OSE.VAS.01, polling again");
+    return VAS_RETRY;
+  }
   if (status_word != 0x9000) {
     ESP_LOGI(TAG, "No OSE.VAS.01 applet (SW %04X)", status_word);
     return VAS_NOT_PRESENT;
@@ -394,8 +399,8 @@ vas_result_t vas_read(uint8_t payload[VAS_PAYLOAD_SIZE], size_t* payload_length)
   response_length = sizeof(response);
   status_word = vas_transceive(get_vas_data, sizeof(get_vas_data), response, &response_length);
   if (status_word == 0) {
-    ESP_LOGE(TAG, "GET VAS DATA exchange failed");
-    return VAS_DONE;
+    ESP_LOGW(TAG, "No answer to GET VAS DATA, polling again");
+    return VAS_RETRY;
   }
   if (status_word == 0x6287 || status_word == 0x6984) {
     // The phone now shows the pass for Face ID / confirmation (6287: locked,

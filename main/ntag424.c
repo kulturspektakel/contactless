@@ -506,10 +506,11 @@ static bool change_key(session_t* session, uint8_t key_no, const uint8_t new_key
   return ok;
 }
 
-// Selects the card and checks that it is an NTAG 424 DNA with the given UID.
-static bool select_card(const uint8_t uid[LENGTH_ID]) {
+// Checks via GetVersion that the selected card is an NTAG 424 DNA with the
+// given UID.
+static bool confirm_card(const uint8_t uid[LENGTH_ID]) {
   uint8_t version_uid[LENGTH_ID];
-  if (!select_ndef_application() || !read_version(version_uid)) {
+  if (!read_version(version_uid)) {
     return false;
   }
   if (memcmp(version_uid, uid, LENGTH_ID) != 0) {
@@ -520,6 +521,15 @@ static bool select_card(const uint8_t uid[LENGTH_ID]) {
   return true;
 }
 
+bool ntag424_recognized(void) {
+  // §8.1.1 Table 4. TB(1) at index 3 (frame waiting times) isn't compared:
+  // NXP's AN12196 example tag answers 61h instead of the datasheet's 71h.
+  static const uint8_t ATS[] = {0x06, 0x77, 0x77, 0x71, 0x02, 0x80};
+  const uint8_t* ats;
+  return iso14443a_last_ats(&ats) == sizeof(ATS) && memcmp(ats, ATS, 3) == 0 &&
+         memcmp(ats + 4, ATS + 4, 2) == 0;
+}
+
 static int authenticate_derived(session_t* session, const uint8_t uid[LENGTH_ID], uint8_t key_no) {
   uint8_t key[KEY_LENGTH];
   int status = derive_key(uid, key_no, key) ? authenticate(session, key_no, key) : STATUS_FAILED;
@@ -527,18 +537,40 @@ static int authenticate_derived(session_t* session, const uint8_t uid[LENGTH_ID]
   return status;
 }
 
-event_t ntag424_read_card(byte_array_t* uid, card_info_t* card) {
-  if (!select_card(uid->bytes)) {
+// The Key 1 session of the current PN532 activation. The read before a
+// payment opens it; the write and the verify read reuse it, without selecting
+// the card again. ndef is the NDEF file as last read or written in this
+// session: nothing else can change it while the session is open.
+static struct {
+  bool open;
+  uint32_t activation;
+  uint8_t uid[LENGTH_ID];
+  session_t session;
+  uint8_t ndef[NDEF_LENGTH];
+} card_session;
+
+static void end_card_session(void) {
+  mbedtls_platform_zeroize(&card_session, sizeof(card_session));
+}
+
+static bool card_session_open(const uint8_t uid[LENGTH_ID]) {
+  return card_session.open && card_session.activation == iso14443a_activation_id() &&
+         memcmp(card_session.uid, uid, LENGTH_ID) == 0;
+}
+
+// Selects the card and opens a new Key 1 session, which reads the NDEF file.
+// Returns CARD_DETECTED_OK, or the card event saying why not. For one of our
+// cards, authenticating with the UID-derived Key 1 proves both the chip and
+// the UID, so only a blank card needs GetVersion.
+static event_t open_card_session(const uint8_t uid[LENGTH_ID]) {
+  end_card_session();
+  if (!select_ndef_application()) {
     return CARD_DETECTED_NOT_READABLE;  // not an NTAG 424 DNA, e.g. a phone
   }
   if (!master_key_loaded) {
     ESP_LOGE(TAG, "NTAG 424 card, but no master key");
     return CARD_DETECTED_INVALID;
   }
-
-  card_info_t new_card = {.chip = CHIP_NTAG424};
-  memcpy(new_card.id, uid->bytes, LENGTH_ID);
-
   // Never probe keys by authenticating: a locked Key 0 can't be recovered
   // (§9). The key version tells blank cards (0x00) from ours.
   int version = key_version(KEY_APP_MASTER);
@@ -546,33 +578,79 @@ event_t ntag424_read_card(byte_array_t* uid, card_info_t* card) {
     return CARD_DETECTED_NOT_READABLE;
   }
   if (version == 0x00) {
+    if (!confirm_card(uid)) {
+      return CARD_DETECTED_NOT_READABLE;
+    }
     // Init changes Key 0 last, so an interrupted init reads as blank again.
     ESP_LOGI(TAG, "Card is blank");
-    *card = new_card;
     return CARD_DETECTED_UNINITIALIZED;
   }
   if (version != KEY_VERSION) {
     ESP_LOGE(TAG, "Not one of our cards (key version %d)", version);
     return CARD_DETECTED_INVALID;
   }
-
-  session_t session;
-  uint8_t ndef[NDEF_LENGTH];
-  int status = authenticate_derived(&session, uid->bytes, KEY_CARD_DATA);
-  bool read = status == STATUS_OK && read_ndef(&session, ndef);
-  mbedtls_platform_zeroize(&session, sizeof(session));
-  if (!read) {
-    ESP_LOGE(TAG, "Reading card failed (auth status %d)", status);
-    return status == STATUS_AUTHENTICATION_ERROR ? CARD_DETECTED_INVALID
-                                                 : CARD_DETECTED_NOT_READABLE;
+  int status = authenticate_derived(&card_session.session, uid, KEY_CARD_DATA);
+  if (status == STATUS_OK && read_ndef(&card_session.session, card_session.ndef)) {
+    card_session.open = true;
+    card_session.activation = iso14443a_activation_id();
+    memcpy(card_session.uid, uid, LENGTH_ID);
+    return CARD_DETECTED_OK;
   }
-  if (memcmp(ndef, NDEF_HEADER, sizeof(NDEF_HEADER)) != 0) {
+  end_card_session();
+  ESP_LOGE(TAG, "Opening card session failed (auth status %d)", status);
+  return status == STATUS_AUTHENTICATION_ERROR ? CARD_DETECTED_INVALID
+                                               : CARD_DETECTED_NOT_READABLE;
+}
+
+// Reuses this activation's card session, or opens a new one, e.g. on a retry
+// after an error ended it.
+static bool ensure_card_session(const uint8_t uid[LENGTH_ID]) {
+  return card_session_open(uid) || open_card_session(uid) == CARD_DETECTED_OK;
+}
+
+// Any card error ends the session on the card, so it ends here too.
+static bool read_card_session(void) {
+  if (!read_ndef(&card_session.session, card_session.ndef)) {
+    end_card_session();
+    return false;
+  }
+  return true;
+}
+
+static bool write_card_session(const uint8_t ndef[NDEF_LENGTH]) {
+  if (!write_ndef(&card_session.session, ndef)) {
+    end_card_session();
+    return false;
+  }
+  memcpy(card_session.ndef, ndef, NDEF_LENGTH);
+  return true;
+}
+
+event_t ntag424_read_card(byte_array_t* uid, card_info_t* card) {
+  card_info_t new_card = {.chip = CHIP_NTAG424};
+  memcpy(new_card.id, uid->bytes, LENGTH_ID);
+
+  if (card_session_open(uid->bytes)) {
+    // The verify read after a write in this activation: one MAC'd read.
+    if (!read_card_session()) {
+      return CARD_DETECTED_NOT_READABLE;
+    }
+  } else {
+    event_t event = open_card_session(uid->bytes);
+    if (event == CARD_DETECTED_UNINITIALIZED) {
+      *card = new_card;
+    }
+    if (event != CARD_DETECTED_OK) {
+      return event;
+    }
+  }
+
+  if (memcmp(card_session.ndef, NDEF_HEADER, sizeof(NDEF_HEADER)) != 0) {
     ESP_LOGE(TAG, "NDEF file doesn't hold a regular card image");
     return CARD_DETECTED_INVALID;
   }
-
   uint8_t image[CARD_IMAGE_LENGTH] = {0};
-  memcpy(image, ndef + NDEF_IMAGE_OFFSET, NDEF_LENGTH - NDEF_IMAGE_OFFSET);
+  memcpy(image, card_session.ndef + NDEF_IMAGE_OFFSET, NDEF_LENGTH - NDEF_IMAGE_OFFSET);
   memcpy(new_card.raw_payload, image, sizeof(image));
   new_card.raw_payload_valid = true;
   return parse_card(image, new_card, NULL, card);  // no hardware counter
@@ -586,6 +664,38 @@ static bool build_ndef(card_info_t* card, uint8_t ndef[NDEF_LENGTH]) {
   memcpy(ndef, NDEF_HEADER, sizeof(NDEF_HEADER));
   memcpy(ndef + NDEF_PAYLOAD_OFFSET, payload, PAYLOAD_BASE64_LENGTH);
   return true;
+}
+
+bool ntag424_write_card(card_info_t* card, const card_info_t* baseline) {
+  if (card->type != REGULAR) {
+    ESP_LOGE(TAG, "NTAG 424 cards are regular cards only");
+    return false;
+  }
+  uint8_t target[NDEF_LENGTH];
+  if (!build_ndef(card, target)) {
+    ESP_LOGE(TAG, "Creating payload failed");
+    return false;
+  }
+  if (!ensure_card_session(card->id)) {
+    return false;
+  }
+  // A single-frame write leaves the old image or the new one (§8.6), so these
+  // are the only two states an interrupted attempt can leave behind.
+  if (memcmp(card_session.ndef, target, NDEF_LENGTH) == 0) {
+    ESP_LOGI(TAG, "Card already holds the pending image");  // a lost response
+    return true;
+  }
+  // baseline->raw_payload is the card image (prefix and payload) after the header.
+  if (memcmp(card_session.ndef, NDEF_HEADER, NDEF_IMAGE_OFFSET) != 0 ||
+      memcmp(
+          card_session.ndef + NDEF_IMAGE_OFFSET,
+          baseline->raw_payload,
+          NDEF_LENGTH - NDEF_IMAGE_OFFSET
+      ) != 0) {
+    ESP_LOGE(TAG, "Card contents conflict with pending transaction");
+    return false;
+  }
+  return write_card_session(target);
 }
 
 // Blank card to ours. Resumable: Key 0 changes last, and the other keys'
@@ -633,18 +743,6 @@ static bool personalize(const uint8_t uid[LENGTH_ID], const uint8_t ndef[NDEF_LE
   return ok;
 }
 
-// One of our cards: rewrite its image with Key 1.
-static bool rewrite(const uint8_t uid[LENGTH_ID], const uint8_t ndef[NDEF_LENGTH]) {
-  session_t session;
-  int status = authenticate_derived(&session, uid, KEY_CARD_DATA);
-  bool ok = status == STATUS_OK && write_ndef(&session, ndef);
-  if (!ok) {
-    ESP_LOGE(TAG, "Rewriting card failed (auth status %d)", status);
-  }
-  mbedtls_platform_zeroize(&session, sizeof(session));
-  return ok;
-}
-
 bool ntag424_initialize_card(card_info_t* card, bool is_uninitialized) {
   if (card->type != REGULAR) {
     ESP_LOGE(TAG, "NTAG 424 cards are regular cards only");
@@ -659,11 +757,13 @@ bool ntag424_initialize_card(card_info_t* card, bool is_uninitialized) {
     ESP_LOGE(TAG, "Creating payload failed");
     return false;
   }
-  if (!select_card(card->id)) {
-    ESP_LOGE(TAG, "Pending card could not be confirmed");
-    return false;
+  bool ok;
+  if (is_uninitialized) {
+    ok = select_ndef_application() && confirm_card(card->id) && personalize(card->id, ndef);
+  } else {
+    // One of our cards: rewrite its image with Key 1.
+    ok = ensure_card_session(card->id) && write_card_session(ndef);
   }
-  bool ok = is_uninitialized ? personalize(card->id, ndef) : rewrite(card->id, ndef);
   if (ok) {
     ESP_LOGI(TAG, "Card initialized successfully");
   }

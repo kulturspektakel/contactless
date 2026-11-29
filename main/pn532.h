@@ -172,6 +172,13 @@ bool iso14443a_read_passive_target_id(
 );  // timeout 0 means no timeout - will block forever.
 // SEL_RES (SAK) of the last successfully inlisted target; bit 0x20 = ISO-DEP.
 uint8_t iso14443a_last_sak(void);
+// ATS (incl. the TL byte) of the last inlisted ISO-DEP target; 0 if none.
+uint8_t iso14443a_last_ats(const uint8_t** ats);
+// Changes with every PN532 command except InDataExchange (a new poll, a
+// deselect, an RF field change, a raw frame) and on a resync: anything that
+// may end a session with the inlisted target. A session opened under one
+// value must not be reused under another.
+uint32_t iso14443a_activation_id(void);
 // response_len is in/out capacity; responses up to a full PN532 frame fit.
 bool iso14443a_in_data_exchange(
     const uint8_t* send,

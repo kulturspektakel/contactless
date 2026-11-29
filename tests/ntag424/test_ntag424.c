@@ -113,6 +113,17 @@ static void run_script(const exchange_t *exchanges, size_t count) {
 
 static size_t tag_process(const uint8_t *apdu, size_t length, uint8_t *out);
 
+// PN532 activation: a new tap starts a new one (see new_tap()).
+static uint32_t activation;
+uint32_t iso14443a_activation_id(void) { return activation; }
+static uint8_t polled_ats[16];
+static uint8_t polled_ats_length;
+uint8_t iso14443a_last_ats(const uint8_t **ats) {
+  *ats = polled_ats;
+  return polled_ats_length;
+}
+static unsigned exchanges;
+
 bool iso14443a_in_data_exchange(const uint8_t *send, uint8_t send_len, uint8_t *response,
                                 uint16_t *response_len) {
   uint8_t out[300];
@@ -125,6 +136,7 @@ bool iso14443a_in_data_exchange(const uint8_t *send, uint8_t send_len, uint8_t *
     CHECK(expected_length == send_len && memcmp(expected, send, send_len) == 0);
     out_length = hex(exchange->response, out);
   } else {
+    ++exchanges;
     out_length = tag_process(send, send_len, out);
     if (out_length == 0) {
       return false;  // no answer: the tag left the field
@@ -153,10 +165,22 @@ typedef struct {
   uint8_t pending_key;
   uint8_t rnd_b[16];
   int leave_at_change_key;  // the tag leaves the field on ChangeKey of this key, -1: never
+  bool lose_write_response;  // apply the next WriteData, but don't answer it
+  bool other_chip;  // GetVersion reports a different product
+  unsigned writes;
   bool present;
 } tag_t;
 
 static tag_t tag;
+
+// A new presentation: a new PN532 activation, and the tag starts without a
+// session.
+static void new_tap(void) {
+  ++activation;
+  tag.authenticated_key = -1;
+  tag.pending = 0;
+  tag.present = true;
+}
 
 static void blank_tag(void) {
   script = NULL;
@@ -166,7 +190,7 @@ static void blank_tag(void) {
   tag.rights[1] = 0xEE;  // Read free, Write free
   tag.authenticated_key = -1;
   tag.leave_at_change_key = -1;
-  tag.present = true;
+  new_tap();
 }
 
 static size_t reply(uint8_t *out, const uint8_t *data, size_t length, uint8_t sw1, uint8_t sw2) {
@@ -337,6 +361,12 @@ static size_t tag_file_data(uint8_t cmd, const uint8_t *data, size_t length, uin
       return tag_error(out, 0x7E);
     }
     memcpy(tag.ndef + offset, data + 7, count);
+    ++tag.writes;
+    if (tag.lose_write_response) {
+      tag.lose_write_response = false;
+      tag.session.counter++;
+      return 0;
+    }
     return secure_reply(out, NULL, 0);
   }
   return secure_reply(out, tag.ndef + offset, count);
@@ -359,9 +389,10 @@ static size_t tag_process(const uint8_t *apdu, size_t length, uint8_t *out) {
   size_t data_length = length > 5 ? apdu[4] : 0;
 
   if (cmd == CMD_GET_VERSION) {
-    static const uint8_t hardware[] = {0x04, 0x04, 0x08, 0x30, 0x00, 0x11, 0x05};
+    static const uint8_t ntag424[] = {0x04, 0x04, 0x08, 0x30, 0x00, 0x11, 0x05};
+    static const uint8_t desfire[] = {0x04, 0x01, 0x01, 0x12, 0x00, 0x1A, 0x05};
     tag.pending = 1;
-    return reply(out, hardware, sizeof(hardware), 0x91, 0xAF);
+    return reply(out, tag.other_chip ? desfire : ntag424, 7, 0x91, 0xAF);
   }
   if (cmd == CMD_ADDITIONAL_FRAME && (tag.pending == 1 || tag.pending == 2)) {
     static const uint8_t software[] = {0x04, 0x04, 0x02, 0x01, 0x01, 0x11, 0x05};
@@ -448,12 +479,12 @@ static void test_an12196_vectors(void) {
   begin_case("SELECT and GetVersion confirm the UID (Tables 9, 12)");
   hex("04968CAA5C5E80", uid);
   run_script(select_and_version, 4);
-  CHECK(select_card(uid) && script_index == 4);
+  CHECK(select_ndef_application() && confirm_card(uid) && script_index == 4);
 
   begin_case("GetVersion with another UID is rejected");
   uid[6] ^= 1;
   run_script(select_and_version, 4);
-  CHECK(!select_card(uid));
+  CHECK(!(select_ndef_application() && confirm_card(uid)));
 
   begin_case("GetKeyVersion without authentication");
   static const exchange_t key_version_script[] = {{"90640000010000", "019100"}};
@@ -612,11 +643,25 @@ static void test_keys_and_layout(void) {
 
 /* ---- flows against the simulated tag ---- */
 
-static void test_flows(void) {
+static void load_test_master_key(void) {
   for (int i = 0; i < 16; i++) {
     master_key[i] = (uint8_t)(0x40 + i);
   }
   master_key_loaded = true;
+}
+
+// The NDEF file holds the card image header and a payload of only `payload`.
+static bool tag_holds(char payload) {
+  for (int i = 0; i < PAYLOAD_BASE64_LENGTH; i++) {
+    if (tag.ndef[NDEF_PAYLOAD_OFFSET + i] != payload) {
+      return false;
+    }
+  }
+  return memcmp(tag.ndef, NDEF_HEADER, sizeof(NDEF_HEADER)) == 0;
+}
+
+static void test_flows(void) {
+  load_test_master_key();
   byte_array_t uid = {.length = 7};
   card_info_t target = {.type = REGULAR, .chip = CHIP_NTAG424};
   uint8_t expected[NDEF_LENGTH];
@@ -635,9 +680,12 @@ static void test_flows(void) {
   CHECK(tag.file_option == 0x01 && tag.rights[0] == 0x10 && tag.rights[1] == 0xE0);
   CHECK(build_ndef(&target, expected) && memcmp(tag.ndef, expected, NDEF_LENGTH) == 0);
 
-  begin_case("our tag reads with Key 1 and goes through parse_card");
+  begin_case("our tag reads with Key 1 and goes through parse_card, without GetVersion");
+  new_tap();
   parse_calls = 0;
+  exchanges = 0;
   CHECK(ntag424_read_card(&uid, &current_card) == CARD_DETECTED_OK && parse_calls == 1);
+  CHECK(exchanges == 5);  // SELECT, GetKeyVersion, auth (2), ReadData
   CHECK(current_card.raw_payload_valid && memcmp(parsed_image, "/$$/AAAA", 8) == 0);
   CHECK(memcmp(current_card.raw_payload, parsed_image, CARD_IMAGE_LENGTH) == 0);
 
@@ -645,10 +693,13 @@ static void test_flows(void) {
   tag.authenticated_key = -1;
   CHECK(file_access(false) == 0 && file_access(true) < 0);
 
-  begin_case("re-init of our tag rewrites the image with Key 1 only");
+  begin_case("re-init reuses the read's session and rewrites only the image");
+  new_tap();
+  CHECK(ntag424_read_card(&uid, &current_card) == CARD_DETECTED_OK);
+  exchanges = 0;
   payload_char = 'B';
-  CHECK(ntag424_initialize_card(&target, false));
-  CHECK(tag.ndef[NDEF_PAYLOAD_OFFSET] == 'B' && all_keys_derived());
+  CHECK(ntag424_initialize_card(&target, false) && exchanges == 1);
+  CHECK(tag_holds('B') && all_keys_derived());
   payload_char = 'A';
 
   begin_case("init interrupted at key 3 resumes on the next tap");
@@ -657,8 +708,8 @@ static void test_flows(void) {
   CHECK(!ntag424_initialize_card(&target, true));
   CHECK(tag.versions[0] == 0 && tag.versions[1] == 1 && tag.versions[2] == 1 &&
         tag.versions[3] == 0);
-  tag.present = true;
   tag.leave_at_change_key = -1;
+  new_tap();
   CHECK(ntag424_read_card(&uid, &current_card) == CARD_DETECTED_UNINITIALIZED);
   CHECK(ntag424_initialize_card(&target, true) && all_keys_derived());
 
@@ -666,8 +717,8 @@ static void test_flows(void) {
   blank_tag();
   tag.leave_at_change_key = 0;
   CHECK(!ntag424_initialize_card(&target, true));
-  tag.present = true;
   tag.leave_at_change_key = -1;
+  new_tap();
   CHECK(ntag424_initialize_card(&target, true) && all_keys_derived());
 
   begin_case("a 424 with our key version but other keys is invalid");
@@ -703,16 +754,129 @@ static void test_flows(void) {
   CHECK(!ntag424_initialize_card(&target, true) && tag.versions[0] == 0);
   master_key_loaded = true;
 
+  begin_case("a blank card that isn't a 424 is not readable, so init can't target it");
+  blank_tag();
+  tag.other_chip = true;
+  CHECK(ntag424_read_card(&uid, &current_card) == CARD_DETECTED_NOT_READABLE);
+  CHECK(!ntag424_initialize_card(&target, true) && tag.versions[1] == 0);
+
   begin_case("a target that is not a 424 (no answer) is not readable");
   blank_tag();
   tag.present = false;
   CHECK(ntag424_read_card(&uid, &current_card) == CARD_DETECTED_NOT_READABLE);
 }
 
+/* ---- payments against the simulated tag ---- */
+
+static byte_array_t payment_uid;
+
+// A fresh tag initialized with image 'A', then presented (new tap) and read:
+// the read's result is the payment baseline.
+static card_info_t present_initialized_tag(void) {
+  card_info_t initial = {.type = REGULAR, .chip = CHIP_NTAG424};
+  blank_tag();
+  memcpy(initial.id, tag.uid, 7);
+  payment_uid.length = 7;
+  memcpy(payment_uid.bytes, tag.uid, 7);
+  payload_char = 'A';
+  CHECK(ntag424_initialize_card(&initial, true));
+  new_tap();
+  card_info_t baseline = {0};
+  CHECK(ntag424_read_card(&payment_uid, &baseline) == CARD_DETECTED_OK);
+  CHECK(baseline.raw_payload_valid && baseline.raw_payload[4] == 'A');
+  return baseline;
+}
+
+static void test_payments(void) {
+  load_test_master_key();
+  card_info_t baseline, target, verified;
+
+  begin_case("a payment reuses the read's session: one write, one verify read");
+  baseline = present_initialized_tag();
+  target = baseline;
+  payload_char = 'B';
+  exchanges = 0;
+  tag.writes = 0;
+  CHECK(ntag424_write_card(&target, &baseline));
+  CHECK(exchanges == 1 && tag.writes == 1 && tag_holds('B'));
+  parse_calls = 0;
+  CHECK(ntag424_read_card(&payment_uid, &verified) == CARD_DETECTED_OK);
+  CHECK(exchanges == 2 && parse_calls == 1 && verified.raw_payload[4] == 'B');
+
+  begin_case("a lost write response: the retry finds the target and doesn't write again");
+  baseline = present_initialized_tag();
+  target = baseline;
+  payload_char = 'B';
+  tag.writes = 0;
+  tag.lose_write_response = true;
+  CHECK(!ntag424_write_card(&target, &baseline));
+  CHECK(tag.writes == 1 && tag_holds('B'));
+  CHECK(ntag424_write_card(&target, &baseline));  // same tap: a new session
+  CHECK(tag.writes == 1);
+  CHECK(ntag424_read_card(&payment_uid, &verified) == CARD_DETECTED_OK);
+  CHECK(verified.raw_payload[4] == 'B');
+
+  begin_case("contents changed since the baseline are not overwritten");
+  baseline = present_initialized_tag();
+  memset(tag.ndef + NDEF_PAYLOAD_OFFSET, 'C', PAYLOAD_BASE64_LENGTH);  // another terminal
+  new_tap();  // re-presented after a failed attempt
+  CHECK(ntag424_read_card(&payment_uid, &verified) == CARD_DETECTED_OK);
+  target = baseline;
+  payload_char = 'B';
+  tag.writes = 0;
+  CHECK(!ntag424_write_card(&target, &baseline));
+  CHECK(tag.writes == 0 && tag_holds('C'));
+
+  begin_case("a session from an earlier tap is never reused");
+  baseline = present_initialized_tag();
+  new_tap();
+  target = baseline;
+  payload_char = 'B';
+  exchanges = 0;
+  CHECK(ntag424_write_card(&target, &baseline));
+  CHECK(exchanges > 1 && tag_holds('B'));  // selected and authenticated again
+
+  begin_case("the tag leaving before the write changes nothing; the next tap completes it");
+  baseline = present_initialized_tag();
+  target = baseline;
+  payload_char = 'B';
+  tag.present = false;
+  CHECK(!ntag424_write_card(&target, &baseline));
+  CHECK(tag_holds('A'));
+  new_tap();
+  CHECK(ntag424_read_card(&payment_uid, &verified) == CARD_DETECTED_OK);
+  CHECK(ntag424_write_card(&target, &baseline) && tag_holds('B'));
+
+  payload_char = 'A';
+}
+
+static void test_recognition(void) {
+  static const uint8_t datasheet[] = {0x06, 0x77, 0x77, 0x71, 0x02, 0x80};
+  static const uint8_t an12196[] = {0x06, 0x77, 0x77, 0x61, 0x02, 0x80};
+  static const uint8_t phone[] = {0x05, 0x78, 0x80, 0x70, 0x02};
+
+  begin_case("the datasheet's and AN12196's NTAG 424 ATS are recognized");
+  memcpy(polled_ats, datasheet, sizeof(datasheet));
+  polled_ats_length = sizeof(datasheet);
+  CHECK(ntag424_recognized());
+  memcpy(polled_ats, an12196, sizeof(an12196));
+  CHECK(ntag424_recognized());
+
+  begin_case("other ATS, or none, are not recognized");
+  memcpy(polled_ats, phone, sizeof(phone));
+  polled_ats_length = sizeof(phone);
+  CHECK(!ntag424_recognized());
+  polled_ats[0] = 0x06;
+  polled_ats_length = 0;
+  CHECK(!ntag424_recognized());
+}
+
 int main(void) {
   test_an12196_vectors();
   test_keys_and_layout();
+  test_recognition();
   test_flows();
+  test_payments();
   printf("NTAG 424 host regression tests passed: %u cases (production driver, AN12196 "
          "vectors, ASan/UBSan).\n",
          cases);

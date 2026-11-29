@@ -52,6 +52,17 @@ changing Key 0. The flow cases cover:
 - Crew targets and a missing master key are refused.
 - A target that isn't a 424 reads as not readable.
 
+Payment cases use a per-tap PN532 activation counter (`new_tap()`):
+
+- A payment reuses the read's session: exactly one WriteData, then one
+  verify read.
+- A write whose response is lost is not repeated: the retry opens a new
+  session, finds the target and succeeds without writing.
+- Contents that changed since the baseline are refused untouched.
+- A session from an earlier tap is never reused.
+- A tag that leaves before the write is unchanged, and the next tap
+  completes the payment.
+
 The simulated tag reuses the driver's own AES, CMAC and MAC helpers, which the
 vector cases check independently. So it tests the flow logic, not
 interoperability. RF timing, tag power and coupling, real EEPROM tearing and

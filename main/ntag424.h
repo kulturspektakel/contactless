@@ -12,7 +12,17 @@
 // Without it, NTAG 424 cards read as invalid.
 void ntag424_load_key(void);
 
+// True if the inlisted target's ATS is an NTAG 424 DNA's, so it isn't a phone.
+bool ntag424_recognized(void);
+
+// One authenticated Key 1 session per PN532 activation: a read opens it, and
+// a write or verify read in the same activation reuses it.
+
 // For an ISO-DEP target that isn't an NTAG 424 DNA (e.g. a phone), returns
 // CARD_DETECTED_NOT_READABLE. Otherwise like ev1_read_card.
 event_t ntag424_read_card(byte_array_t* uid, card_info_t* card);
+// Writes the target image if the card still holds baseline's image; succeeds
+// without writing if it already holds the target. rfid.c has checked the
+// transition (same card, counter + 1).
+bool ntag424_write_card(card_info_t* card, const card_info_t* baseline);
 bool ntag424_initialize_card(card_info_t* card, bool is_uninitialized);

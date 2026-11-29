@@ -6,7 +6,7 @@ rights, init order, what never to do) are in the "NTAG 424 DNA cards"
 section of [`CLAUDE.md`](../CLAUDE.md); the driver is
 [`main/ntag424.c`](../main/ntag424.c).
 
-## Status (2026-11-28)
+## Status (2026-11-29)
 
 | Area | State |
 | --- | --- |
@@ -14,7 +14,7 @@ section of [`CLAUDE.md`](../CLAUDE.md); the driver is
 | Init (blank → ours, resumable; re-init of ours) | done, completed on hardware once |
 | Authenticated read (Key 1, MAC'd) + `parse_card` | done, works on hardware |
 | Crew init ignores 424s | done, not yet checked on hardware |
-| Payments (`WRITE_CARD`) | **not implemented** — `rfid.c` `write_card()` fails them on purpose |
+| Payments (`WRITE_CARD`: charge, cash-out, repair) | done; top-up and charge worked on hardware, incl. completing after a lost write on re-presentation |
 
 The payload in the NDEF file is byte-for-byte the EV1 format
 (`https://kult.cash/$$/<23 chars>`, salted SHA-1 signature), so the website
@@ -47,19 +47,19 @@ power cycle did.
 
 ## Next steps
 
-1. **Payments on 424 cards**, built around **one authenticated Key 1 session
-   per tap**: MAC'd read of the card image, the single-frame `WriteData`, and
-   the verify read in the same session. Today each operation re-selects,
-   re-checks the UID via GetVersion and re-authenticates (~8 exchanges,
-   ~160 ms each time). Reading in the same session as the write also
-   guarantees the balance being charged came from that card.
-   - Keep the session for one PN532 activation; wipe it on deselect, card
-     removal or re-poll. Any card error ends the session on the card, so a
-     retry must authenticate again.
-   - Let the 424 write verify in-session and report that, so `rfid.c` can
-     skip its generic full re-read for 424s — but keep updating
-     `current_card`, which the state machine reads after `WRITE_SUCCESSFUL`.
-   - Remove the "payments not implemented" placeholder in `write_card()`.
+1. **Test payments on hardware.** A payment reuses the read's Key 1
+   session: read (5 exchanges) + `WriteData` + the verify read (one each).
+   Measured with a sticker (2026-11-29): read 334 ms, complete payment
+   519 ms; each exchange still costs 45–90 ms in the PN532 link (full
+   265-byte frame read at 100 kHz, a tick-long sleep per command). Check a charge, a top-up, a cash-out,
+   pulling the card during the write (the retry must not charge twice: it
+   finds the target already written), and re-presenting it after a failure.
+   Use a card-sized 424 or the sticker over the antenna's edge.
+   Recovery (a card that drops out is brought back with an RF field reset
+   and polled for within 1.5 s) was checked on hardware with injected
+   faults: field lost before the write → written once on the retry; field
+   lost right after the write → "card already holds the pending image", no
+   second write; both without the WRITE_FAILED screen.
 2. **Production master key.** The `ntag_key` on the test terminal is a test
    key. Generate a new one (`openssl rand -hex 16`), provision the *same* key
    on every terminal (`device_config/ntag_key`, 16-byte `hex2bin` blob in the
@@ -74,8 +74,9 @@ power cycle did.
 - [`tests/ntag424`](../tests/ntag424/README.md) (`sh tests/ntag424/run.sh`,
   needs a host mbedtls 3.x) checks the 424 driver against the NXP AN12196
   worked examples (auth, session keys, MAC, encrypted ChangeFileSettings /
-  ChangeKey, CRC32) and runs the init/read flows against a simulated tag
-  that enforces the datasheet's access rules. Extend it with the payment
-  write when that lands.
+  ChangeKey, CRC32) and runs init, read and payment flows against a
+  simulated tag that enforces the datasheet's access rules: one write plus
+  one verify read per payment, lost write responses, changed contents,
+  stale sessions from earlier taps, and the tag leaving mid-payment.
 - `tests/rfid` and `tests/pn532` cover the EV1 path and the PN532 driver;
   the RFID suite stubs the 424 driver.

@@ -23,7 +23,9 @@ static unsigned selections;
 static unsigned reselections, increment_requests;
 static uint64_t failed_counter_reads, failed_page_reads, failed_page_writes;
 static bool fail_authentication, lost_increment_reply;
-static bool fail_reselection, change_pending_on_failed_write, change_counter_after_pages;
+static bool change_pending_on_failed_write, change_counter_after_pages;
+/* From this reselection on, the card is gone for gone_polls reselections. */
+static unsigned gone_from_reselection, gone_polls;
 static bool substitute_counter_readback;
 static bool fail_verification_read;
 static bool force_signature_collision;
@@ -202,9 +204,11 @@ vas_result_t vas_read(uint8_t payload[VAS_PAYLOAD_SIZE], size_t *payload_length)
   *payload_length = vas_payload_length;
   return vas_outcome;
 }
-// Only Ultralight EV1 tags here: SAK 0x00 routes reads to ev1.c.
-uint8_t iso14443a_last_sak(void) { return 0x00; }
+// A presented phone (any VAS outcome) is ISO-DEP; otherwise an Ultralight
+// EV1 tag, whose SAK 0x00 routes reads to ev1.c.
+uint8_t iso14443a_last_sak(void) { return vas_outcome == VAS_NOT_PRESENT ? 0x00 : 0x20; }
 void ntag424_load_key(void) {}
+bool ntag424_recognized(void) { return false; }
 event_t ntag424_read_card(byte_array_t *uid, card_info_t *card) {
   (void)uid;
   (void)card;
@@ -217,6 +221,12 @@ bool ntag424_initialize_card(card_info_t *card, bool is_uninitialized) {
   CHECK(!"NTAG 424 driver reached");
   return false;
 }
+bool ntag424_write_card(card_info_t *card, const card_info_t *baseline) {
+  (void)card;
+  (void)baseline;
+  CHECK(!"NTAG 424 driver reached");
+  return false;
+}
 bool iso14443a_read_passive_target_id(uint8_t baud, uint8_t *uid, uint8_t *length,
                                      uint16_t timeout) {
   (void)baud;
@@ -225,7 +235,10 @@ bool iso14443a_read_passive_target_id(uint8_t baud, uint8_t *uid, uint8_t *lengt
     if (++selections > 1) longjmp(task_exit, 2);
   } else {
     ++reselections;
-    if (fail_reselection) return false;
+    if (gone_from_reselection && reselections >= gone_from_reselection && gone_polls > 0) {
+      --gone_polls;
+      return false;
+    }
   }
   memcpy(uid, selected_uid, sizeof(selected_uid));
   *length = selected_uid_length;
@@ -242,8 +255,10 @@ bool mfc_read_data_block(uint8_t block, uint8_t *bytes) {
   CHECK(false);
   return false;
 }
-void vTaskDelay(TickType_t ticks) { (void)ticks; }
-int64_t esp_timer_get_time(void) { return 1000000; }
+// Delays advance a fake clock, so time-bounded waits (card recovery) end.
+static int64_t fake_now = 1000000;
+void vTaskDelay(TickType_t ticks) { fake_now += (int64_t)ticks * portTICK_PERIOD_MS * 1000; }
+int64_t esp_timer_get_time(void) { return fake_now; }
 EventBits_t xEventGroupSetBits(EventGroupHandle_t group, EventBits_t bits) {
   (void)group;
   return bits;
@@ -309,7 +324,8 @@ static void begin_case(const char *name) {
   reselections = increment_requests = 0;
   failed_counter_reads = failed_page_reads = failed_page_writes = 0;
   fail_authentication = lost_increment_reply = in_task = false;
-  fail_reselection = change_pending_on_failed_write = change_counter_after_pages = false;
+  change_pending_on_failed_write = change_counter_after_pages = false;
+  gone_from_reselection = gone_polls = 0;
   substitute_counter_readback = fail_verification_read = false;
   force_signature_collision = false;
   selected_uid_length = sizeof(selected_uid);
@@ -418,17 +434,6 @@ static void test_prewrite_guards(void) {
   CHECK(physical_counter == 41);
   check_target_payload();
 
-  begin_case("failed card reselection cannot write, authenticate, or increment");
-  fail_reselection = true;
-  CHECK(!attempt_write());
-  CHECK(reselections == 1 && authentications == 0 && counter_reads == 0);
-  CHECK(page_writes == 0 && increments == 0);
-
-  begin_case("unsupported reselection UID length is rejected");
-  selected_uid_length = 4;
-  CHECK(!attempt_write());
-  CHECK(authentications == 0 && page_writes == 0 && increments == 0);
-
   begin_case("regular target cannot use a crew transaction baseline");
   current_state.data_before_write.type = CREW;
   CHECK(!attempt_write());
@@ -491,6 +496,36 @@ static void test_retry_loop(void) {
   CHECK(current_state.data_before_write.data.regular.counter == 40);
   CHECK(current_state.data_to_write.data.regular.counter == 41);
   check_target_payload();
+
+  begin_case("a card that doesn't come back ends the write after one attempt");
+  failed_counter_reads = UINT64_C(1) << 1; /* attempt 0's fresh counter read */
+  gone_from_reselection = 1;
+  gone_polls = UINT32_MAX;
+  int64_t started = fake_now;
+  CHECK(run_presentation() == 1 && terminal_event == WRITE_UNSUCCESSFUL);
+  CHECK(counter_reads == 2 && page_writes == 0 && increments == 0);
+  CHECK(fake_now - started >= CARD_RECOVERY_WINDOW * 1000);
+
+  begin_case("a card that comes back during recovery completes the write once");
+  failed_counter_reads = UINT64_C(1) << 1;
+  gone_from_reselection = 1;
+  gone_polls = 5;
+  CHECK(run_presentation() == 1 && terminal_event == WRITE_SUCCESSFUL);
+  CHECK(gone_polls == 0 && increments == 1 && physical_counter == 41);
+  check_target_payload();
+
+  begin_case("a read that drops out is read again before any card event");
+  current_state.mode = CHARGE_LIST;
+  failed_page_reads = UINT64_C(1); /* the first page read of the presentation */
+  CHECK(run_presentation() == 2);
+  CHECK(reselections == 1 && event_count == 2);
+  CHECK(events[0] == CARD_DETECTED_OK && events[1] == CARD_REMOVED);
+
+  begin_case("an unreadable card is retried a bounded number of times, without events");
+  current_state.mode = CHARGE_LIST;
+  failed_page_reads = UINT64_MAX;
+  CHECK(run_presentation() == 2);
+  CHECK(reselections == CARD_RETRIES && event_count == 0);
 
   begin_case("partial payload write retries once against unchanged physical baseline");
   failed_page_writes = UINT64_C(1) << 2;

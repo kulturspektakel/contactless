@@ -34,6 +34,11 @@ uint8_t _uidLen;       // uid len
 uint8_t _key[6];       // Mifare Classic key
 uint8_t _inListedTag;  // Tg number of inlisted tag.
 static uint8_t _inListedSak;  // SEL_RES of inlisted tag.
+static uint8_t _inListedAts[16];  // ATS of inlisted tag, incl. TL; empty if none.
+static uint8_t _inListedAtsLength;
+// Changes whenever a session with the inlisted tag may have ended (see
+// pn532_send_cmd_check_ack).
+static uint32_t _activation;
 
 // IRQ Event handler
 #define ESP_INTR_FLAG_DEFAULT 0
@@ -409,6 +414,11 @@ static bool pn532_resynchronize(void) {
 /**************************************************************************/
 // default timeout of one second
 bool pn532_send_cmd_check_ack(uint8_t* cmd, uint8_t cmdlen, uint16_t timeout) {
+  // Only InDataExchange continues a session with the inlisted target; any
+  // other command (poll, deselect, RF field, raw frame) or a resync may end it.
+  if (cmd[0] != PN532_COMMAND_INDATAEXCHANGE || pn532_needs_resync) {
+    _activation++;
+  }
   if (pn532_needs_resync && !pn532_resynchronize()) {
     // Both lines should idle high; a low SDA means a device is holding the bus.
     ESP_LOGE(
@@ -585,11 +595,24 @@ bool iso14443a_read_passive_target_id(
   *uid_len = length_id;
   _inListedTag = pn532_packetbuffer[8];
   _inListedSak = pn532_packetbuffer[11];
+  // ISO-DEP targets append their ATS after the UID.
+  int ats_length = length - 6 - length_id;
+  _inListedAtsLength = ats_length > 0 && ats_length <= (int)sizeof(_inListedAts) ? ats_length : 0;
+  memcpy(_inListedAts, pn532_packetbuffer + 13 + length_id, _inListedAtsLength);
   return true;
 }
 
 uint8_t iso14443a_last_sak(void) {
   return _inListedSak;
+}
+
+uint8_t iso14443a_last_ats(const uint8_t** ats) {
+  *ats = _inListedAts;
+  return _inListedAtsLength;
+}
+
+uint32_t iso14443a_activation_id(void) {
+  return _activation;
 }
 
 /**************************************************************************/

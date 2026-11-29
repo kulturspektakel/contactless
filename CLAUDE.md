@@ -74,22 +74,32 @@ after any defaults change.
   by SAK, init/write by the `chip` the read recorded), and
   `handle_wallet_pass` handles VAS phones. Drivers fill the `card_info_t`
   they are passed and never touch `current_card`; only the RFID task
-  assigns it.
+  assigns it. Recovery: when a write attempt fails, or a card (not a phone)
+  drops out mid-read, `reacquire_card()` resets the RF field (the card
+  restarts cleanly) and polls for the same UID within
+  `CARD_RECOVERY_WINDOW` (1.5 s, shared by a write's retries), so a card
+  that briefly dropped out completes in the same presentation instead of
+  showing WRITE_FAILED. A presentation that never sent a card event skips
+  `MINIMUM_CARD_TIME` and polls again right after removal.
 - `main/ev1.c` — Mifare Ultralight EV1 chip driver: password/PACK, page
   layout, hardware counter, init, and the payment-write reconciliation.
   Chip-specific code goes in its driver, not in `rfid.c`.
 - `main/ntag424.c` — NTAG 424 DNA chip driver (regular cards only): AES
-  auth, secure messaging, init, authenticated read. `rfid.c` sends ISO-DEP
-  targets (SAK `0x20`) that aren't presenting a VAS pass here; see "NTAG 424
-  DNA cards" below. Payments on 424 cards aren't implemented yet — the RFID
-  task fails `WRITE_CARD` for them.
+  auth, secure messaging, init, authenticated read, payment write. `rfid.c`
+  sends ISO-DEP targets (SAK `0x20`) that aren't presenting a VAS pass here;
+  see "NTAG 424 DNA cards" below. The write dispatcher in `rfid.c` checks
+  every regular-card transition (same card and chip, captured baseline
+  image, counter + 1) before either driver writes.
 - `main/vas.c` — Apple VAS (Wallet NFC pass) reader: ECP frame, SELECT
   `OSE.VAS.01`, GET VAS DATA, ECDH + AES-GCM decrypt. Pass type ID
   (`pass.de.kulturspektakel.crew`) is hard-coded; the reader private key is
   NVS `device_config/vas_key` (32-byte blob, never in the repo), loaded by
   `vas_load_key()` at RFID start, which also derives the key ID. No key =
   VAS off. Called from
-  the `rfid.c` poll loop for ISO-DEP targets (SAK `0x20`). The pass message is
+  the `rfid.c` poll loop for ISO-DEP targets (SAK `0x20`), except those whose
+  ATS is an NTAG 424's (`ntag424_recognized()`). A SELECT or GET VAS DATA
+  without any answer means the phone moved: `VAS_RETRY`, poll again at once;
+  the 3 s field-off cooldown follows only finished reads. The pass message is
   a crew card's Base64 payload; `read_wallet_pass()` wraps it in a `/$c/` card
   image and runs it through the same `parse_card()` as a tag, taking the card
   ID from the payload and setting `read_only`. It then sends the normal card
@@ -276,6 +286,22 @@ SDM. Section numbers below refer to the NT4H2421Gx datasheet, Rev. 3.0.
   (§8.6): the card has the old image or the new one. The whole 43-byte NDEF
   message goes in one unchained frame (~64-byte APDU, hence
   `PN532_MAX_CMDLEN`); don't split it or let it chain.
+- **One session per tap.** The driver keeps one Key 1 session per PN532
+  activation (`iso14443a_activation_id()`, which changes with every PN532
+  command except InDataExchange, i.e. on every poll, deselect, RF field
+  change or raw frame). The read before a payment opens
+  it; the write (one `WriteData`) and the RFID task's verify read reuse it,
+  so a payment is the read plus two exchanges. The read itself is SELECT,
+  GetKeyVersion, AuthenticateEV2First (2) and ReadData: authenticating with
+  the UID-derived Key 1 proves the chip and the UID, so GetVersion only runs
+  for blank cards, before init can target them. A retry after an error opens
+  a new session, which re-reads the card. Never send a SELECT inside a
+  session: the datasheet doesn't promise it keeps the authentication, so
+  treat it as ending it. Never reuse a session across activations.
+- **Payment write.** Because a write is atomic, the card holds either the
+  baseline image or the target: target → done without writing (an earlier
+  attempt's response was lost); baseline → write; anything else → refuse
+  (changed elsewhere) — no EV1-style page reconciliation.
 - **Counter.** No hardware counter; the payload's counter field is the
   card's counter (the driver passes no `hardware_counter` to
   `parse_card`). Re-initializing a 424 increments it.

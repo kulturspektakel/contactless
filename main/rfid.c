@@ -42,6 +42,11 @@ card_info_t current_card = {0};
 #define RFID_POLL_INTERVAL 100  // ms between polls while no card is present
 #define RFID_POLL_TIMEOUT 500   // ms; one activation attempt answers well within this
 #define VAS_COOLDOWN 3000       // ms with the field off after an Apple VAS read
+// ms a card that dropped out (moved, or a sticker lost power) may take to come
+// back within the same presentation; a read's or a write's retries share it
+#define CARD_RECOVERY_WINDOW 1500
+#define CARD_RECOVERY_POLL_INTERVAL 30  // ms between polls while waiting for it
+#define CARD_RETRIES 2                  // further attempts after a failed read or write
 #define OFFSET_COUNTER LENGTH_ID
 #define OFFSET_VALID_UNTIL LENGTH_ID
 #define OFFSET_DEPOSIT LENGTH_ID + LENGTH_COUNTER
@@ -313,22 +318,76 @@ static event_t read_card(byte_array_t* uid, card_info_t* card) {
   return ev1_read_card(uid, card);
 }
 
+// Targets a card driver handles, as opposed to a phone that isn't presenting
+// a pass: only for these is a failed read worth retrying.
+static bool target_is_card(void) {
+  return !(iso14443a_last_sak() & 0x20) || ntag424_recognized();
+}
+
 static bool initialize_card(card_info_t* target, bool is_uninitialized) {
   return target->chip == CHIP_NTAG424 ? ntag424_initialize_card(target, is_uninitialized)
                                       : ev1_initialize_card(target, is_uninitialized);
 }
 
 static bool write_card(card_info_t* target, const card_info_t* baseline) {
-  if (target->chip == CHIP_NTAG424) {
-    ESP_LOGE(RFID_TASK, "Payments on NTAG 424 cards are not implemented yet");
+  // A regular-card write must continue the exact card state it was computed
+  // from: same card and chip, a captured raw image, counter + 1.
+  if (target->type == REGULAR &&
+      (baseline->type != REGULAR || !baseline->raw_payload_valid ||
+       baseline->chip != target->chip || memcmp(target->id, baseline->id, LENGTH_ID) != 0 ||
+       (uint32_t)target->data.regular.counter != (uint32_t)baseline->data.regular.counter + 1)) {
+    ESP_LOGE(RFID_TASK, "Invalid pending transaction baseline or counter transition");
     return false;
   }
-  return ev1_write_card(target, baseline);
+  return target->chip == CHIP_NTAG424 ? ntag424_write_card(target, baseline)
+                                      : ev1_write_card(target, baseline);
+}
+
+// Brings back a card that stopped answering. A short RF field reset restarts
+// it from a clean state, whatever it was in; then its UID is polled for until
+// the deadline (esp_timer time). Any other card is ignored.
+static bool reacquire_card(const byte_array_t* uid, int64_t deadline) {
+  pn532_set_rf_field(false);
+  vTaskDelay(20 / portTICK_PERIOD_MS);  // long enough for the card to lose power
+  pn532_set_rf_field(true);
+  do {
+    byte_array_t polled = {0};
+    if (iso14443a_read_passive_target_id(
+            PN532_MIFARE_ISO14443A, polled.bytes, &polled.length, I2C_READ_TIMEOUT
+        ) &&
+        polled.length == uid->length && memcmp(polled.bytes, uid->bytes, uid->length) == 0) {
+      ESP_LOGI(RFID_TASK, "Card is back");
+      return true;
+    }
+    vTaskDelay(CARD_RECOVERY_POLL_INTERVAL / portTICK_PERIOD_MS);
+  } while (esp_timer_get_time() < deadline);
+  ESP_LOGW(RFID_TASK, "Card did not come back");
+  return false;
+}
+
+// reacquire_card() within a recovery window that starts with the first
+// failure; *deadline is 0 until then.
+static bool recover_card(const byte_array_t* uid, int64_t* deadline) {
+  if (*deadline == 0) {
+    *deadline = esp_timer_get_time() + CARD_RECOVERY_WINDOW * 1000;
+  }
+  return reacquire_card(uid, *deadline);
+}
+
+// Waits until the card has left the field.
+static void wait_for_removal(void) {
+  iso14443a_in_deselect();
+  while (iso14443a_in_auto_poll(1)) {
+    taskYIELD();
+  }
 }
 
 // Handles the inlisted target if it is an Apple VAS device. Returns false
 // for anything else, which then goes through the card flow.
 static bool handle_wallet_pass(void) {
+  if (target_is_card()) {
+    return false;
+  }
   uint8_t pass[VAS_PAYLOAD_SIZE];
   size_t pass_length = 0;
   vas_result_t vas = vas_read(pass, &pass_length);
@@ -336,7 +395,8 @@ static bool handle_wallet_pass(void) {
     return false;
   }
   // Deselect ends the VAS transaction so the next poll can find the phone
-  // again. While it waits for authentication, re-poll right away. After a
+  // again. While it waits for authentication, or after it stopped answering,
+  // re-poll right away. After a
   // finished read, dropping the field shows the checkmark and the pause
   // keeps the phone from being read again straight away. Only a decrypted
   // pass sends a card event, and so the CARD_REMOVED that ends it.
@@ -416,11 +476,7 @@ void rfid(void* params) {
 
   while (1) {
     if (card_seen_at > 0) {
-      iso14443a_in_deselect();
-      while (iso14443a_in_auto_poll(1)) {
-        taskYIELD();
-      }
-      // card removed
+      wait_for_removal();
       int64_t card_seen_for = (esp_timer_get_time() - card_seen_at) / 1000;
       ESP_LOGI(RFID_TASK, "card seen for %lld", card_seen_for);
       card_seen_at = 0;
@@ -449,24 +505,38 @@ void rfid(void* params) {
       continue;
     }
 
-    card_seen_at = esp_timer_get_time();
-
     if (is_old_card(&uid)) {
+      card_seen_at = esp_timer_get_time();
       trigger_event(CARD_DETECTED_OLD_CARD);
       continue;
     }
 
+    // Until a card event is sent, nothing is shown: a target that fails here
+    // only has to leave, without the minimum display time or CARD_REMOVED.
     if (uid.length != 7) {
       ESP_LOGE(RFID_TASK, "Invalid UID length: %d", uid.length);
+      wait_for_removal();
       continue;
     }
 
     ESP_LOGI(RFID_TASK, "New card present");
+    int64_t card_detected_at = esp_timer_get_time();
     event_t read_status = read_card(&uid, &current_card);
+    // A card (not a phone) that dropped out mid-read is brought back and read
+    // again.
+    int64_t recovery_deadline = 0;
+    for (int i = 0; i < CARD_RETRIES && read_status == CARD_DETECTED_NOT_READABLE &&
+                    target_is_card() && recover_card(&uid, &recovery_deadline);
+         i++) {
+      ESP_LOGI(RFID_TASK, "Reading again (%d)", i + 1);
+      read_status = read_card(&uid, &current_card);
+    }
     if (read_status == CARD_DETECTED_NOT_READABLE) {
       ESP_LOGE(RFID_TASK, "Reading card failed");
+      wait_for_removal();
       continue;
     }
+    card_seen_at = card_detected_at;
     trigger_event(read_status);
 
     if (current_state.mode != WRITE_CARD && current_state.mode != WRITE_CARD_INITIALIZE) {
@@ -484,9 +554,14 @@ void rfid(void* params) {
     card_info_t baseline = current_state.data_before_write;
     mode_type write_mode = current_state.mode;
     bool success = false;
-    for (int i = 0; i < 3; i++) {
+    recovery_deadline = 0;
+    for (int i = 0; i <= CARD_RETRIES; i++) {
       if (i > 0) {
-        vTaskDelay(100 / portTICK_PERIOD_MS);
+        // The card may have dropped out: get it back on a fresh activation
+        // instead of retrying a connection that no longer answers.
+        if (!recover_card(&uid, &recovery_deadline)) {
+          break;
+        }
         ESP_LOGI(RFID_TASK, "Retrying... (%d)", i);
       }
       if (current_state.mode != write_mode) {

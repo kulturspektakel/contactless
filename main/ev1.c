@@ -134,24 +134,6 @@ event_t ev1_read_card(byte_array_t* uid, card_info_t* card) {
 }
 
 bool ev1_write_card(card_info_t* card, const card_info_t* baseline) {
-  if (card->type == REGULAR &&
-      (baseline->type != REGULAR || !baseline->raw_payload_valid ||
-       memcmp(card->id, baseline->id, LENGTH_ID) != 0 ||
-       (uint32_t)card->data.regular.counter != (uint32_t)baseline->data.regular.counter + 1)) {
-    ESP_LOGE(RFID_TASK, "Invalid pending transaction baseline or counter transition");
-    return false;
-  }
-
-  // A card can disappear or change between immediate retries. Confirm identity
-  // again before authentication, rather than relying on the cached read.
-  byte_array_t uid = {0};
-  if (!iso14443a_read_passive_target_id(
-          PN532_MIFARE_ISO14443A, uid.bytes, &uid.length, I2C_READ_TIMEOUT
-      ) ||
-      uid.length != LENGTH_ID || memcmp(uid.bytes, card->id, LENGTH_ID) != 0) {
-    ESP_LOGE(RFID_TASK, "Pending card could not be confirmed");
-    return false;
-  }
   if (!authenticate_and_validate_pack(card, false, false)) {
     return false;
   }

@@ -15,7 +15,7 @@ production retry algorithm is not reproduced in test code.
 
 Cases check rejection before page writes for unexplained counters and invalid
 transactions, fresh counter reads on each attempt, fixed baseline/target
-snapshots, bounded card reselection, exact-once increment recovery, final target
+snapshots, card recovery bounded by its window, exact-once increment recovery, final target
 verification, and same-target re-presentation. Boundary cases cover counters
 65,534 and 65,535 and rejection of a wrapped target. The companion
 [`tests/pn532`](../pn532/README.md) suite checks actual wire framing, full 24-bit
@@ -36,6 +36,12 @@ alignment checking. Its temporary executable is removed afterward. A
 deterministic hash replaces SHA-1; a standard Base64 implementation replaces
 the SDK function while retaining its terminating-NUL behavior. These seams test
 payload plumbing and retry behavior, not cryptographic compatibility.
+
+Recovery cases use an advancing fake clock: a card that doesn't come back
+ends the write after one attempt and the recovery window; one that comes back
+mid-window completes with a single increment; a read that drops out is read
+again before any card event; an unreadable card is retried a bounded number of
+times and sends no events.
 
 Initialization and crew smoke cases verify separation from normal-payment
 counter guards. Initialization fault cases stop at authentication or the first

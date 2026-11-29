@@ -18,7 +18,7 @@ bool vas_send_ecp(void);
 
 typedef enum {
   VAS_NOT_PRESENT,  // not an Apple VAS device; use the regular card flow
-  VAS_RETRY,        // phone is waiting for the user to authenticate; poll again
+  VAS_RETRY,        // phone waits for authentication, or stopped answering; poll again
   VAS_DONE,         // read finished without a pass payload
   VAS_PASS_READ,    // pass payload decrypted into the caller's buffer
 } vas_result_t;
