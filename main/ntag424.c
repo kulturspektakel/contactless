@@ -538,8 +538,7 @@ static int authenticate_derived(session_t* session, const uint8_t uid[LENGTH_ID]
 }
 
 // The Key 1 session of the current PN532 activation. The read before a
-// payment opens it; the write and the verify read reuse it, without selecting
-// the card again. ndef is the NDEF file as last read or written in this
+// payment opens it; the write reuses it, without selecting the card again. ndef is the NDEF file as last read or written in this
 // session: nothing else can change it while the session is open.
 static struct {
   bool open;
@@ -609,14 +608,6 @@ static bool ensure_card_session(const uint8_t uid[LENGTH_ID]) {
 }
 
 // Any card error ends the session on the card, so it ends here too.
-static bool read_card_session(void) {
-  if (!read_ndef(&card_session.session, card_session.ndef)) {
-    end_card_session();
-    return false;
-  }
-  return true;
-}
-
 static bool write_card_session(const uint8_t ndef[NDEF_LENGTH]) {
   if (!write_ndef(&card_session.session, ndef)) {
     end_card_session();
@@ -642,12 +633,11 @@ event_t ntag424_read_card(byte_array_t* uid, card_info_t* card) {
   card_info_t new_card = {.chip = CHIP_NTAG424};
   memcpy(new_card.id, uid->bytes, LENGTH_ID);
 
-  if (card_session_open(uid->bytes)) {
-    // The verify read after a write in this activation: one MAC'd read.
-    if (!read_card_session()) {
-      return CARD_DETECTED_NOT_READABLE;
-    }
-  } else {
+  // With this activation's session still open, this is the verify read after
+  // a write, and it needs no exchange: ndef is what the session last read or
+  // wrote, a write's response MAC proves the card stored it, and a
+  // single-frame write is atomic (§8.6).
+  if (!card_session_open(uid->bytes)) {
     event_t event = open_card_session(uid->bytes);
     if (event == CARD_DETECTED_UNINITIALIZED) {
       *card = new_card;

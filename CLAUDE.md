@@ -294,10 +294,13 @@ Section numbers below refer to the NT4H2421Gx datasheet, Rev. 3.0.
   activation (`iso14443a_activation_id()`, which changes with every PN532
   command except InDataExchange, i.e. on every poll, deselect, RF field
   change or raw frame). The read before a payment opens
-  it; the write (one `WriteData`) and the RFID task's verify read reuse it,
-  so a payment is the read plus two exchanges. The read itself is SELECT,
-  GetKeyVersion, AuthenticateEV2First (2) and ReadData: authenticating with
-  the UID-derived Key 1 proves the chip and the UID, so GetVersion only runs
+  it and the write (one `WriteData`) reuses it, so a payment is the read
+  plus one exchange. The RFID task's verify read in the same session sends
+  nothing: it gets the image the session last read or wrote, which the
+  write's response MAC already proved the card stored (atomic, §8.6). The
+  read itself is SELECT, GetKeyVersion, AuthenticateEV2First (2) and
+  ReadData: authenticating with the UID-derived Key 1 proves the chip and
+  the UID, so GetVersion only runs
   for blank cards, before init can target them. A retry after an error opens
   a new session, which re-reads the card. Never send a SELECT inside a
   session: the datasheet doesn't promise it keeps the authentication, so

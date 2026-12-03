@@ -48,10 +48,12 @@ power cycle did.
 ## Next steps
 
 1. **Test payments on hardware.** A payment reuses the read's Key 1
-   session: read (5 exchanges) + `WriteData` + the verify read (one each).
-   Measured with a sticker (2026-11-29): read 334 ms, complete payment
-   519 ms; each exchange still costs 45–90 ms in the PN532 link (full
-   265-byte frame read at 100 kHz, a tick-long sleep per command). Check a charge, a top-up, a cash-out,
+   session: read (5 exchanges) + `WriteData`; the verify read in the same
+   session is answered from the written image (the write's response MAC
+   proves it stored). Measured with a card (2026-12-03), after the PN532
+   link fixes (400 kHz I²C, responses read only as long as the caller's
+   buffer, no sleep per command): read ~160 ms, charge from tap to new
+   balance ~210 ms. A charge worked on hardware. Check a top-up, a cash-out,
    pulling the card during the write (the retry must not charge twice: it
    finds the target already written), and re-presenting it after a failure.
    Use a card-sized 424 or the sticker over the antenna's edge.
@@ -75,8 +77,8 @@ power cycle did.
   needs a host mbedtls 3.x) checks the 424 driver against the NXP AN12196
   worked examples (auth, session keys, MAC, encrypted ChangeFileSettings /
   ChangeKey, CRC32) and runs init, read and payment flows against a
-  simulated tag that enforces the datasheet's access rules: one write plus
-  one verify read per payment, lost write responses, changed contents,
+  simulated tag that enforces the datasheet's access rules: one write and
+  no further exchange per payment, lost write responses, changed contents,
   stale sessions from earlier taps, and the tag leaving mid-payment.
 - `tests/rfid` and `tests/pn532` cover the EV1 path and the PN532 driver;
   the RFID suite stubs the 424 driver.

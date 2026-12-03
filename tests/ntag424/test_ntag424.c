@@ -792,7 +792,7 @@ static void test_payments(void) {
   load_test_master_key();
   card_info_t baseline, target, verified;
 
-  begin_case("a payment reuses the read's session: one write, one verify read");
+  begin_case("a payment reuses the read's session: one write, and the verify read sends nothing");
   baseline = present_initialized_tag();
   target = baseline;
   payload_char = 'B';
@@ -802,7 +802,7 @@ static void test_payments(void) {
   CHECK(exchanges == 1 && tag.writes == 1 && tag_holds('B'));
   parse_calls = 0;
   CHECK(ntag424_read_card(&payment_uid, &verified) == CARD_DETECTED_OK);
-  CHECK(exchanges == 2 && parse_calls == 1 && verified.raw_payload[4] == 'B');
+  CHECK(exchanges == 1 && parse_calls == 1 && verified.raw_payload[4] == 'B');
 
   begin_case("a lost write response: the retry finds the target and doesn't write again");
   baseline = present_initialized_tag();

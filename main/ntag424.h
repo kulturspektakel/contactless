@@ -16,7 +16,9 @@ void ntag424_load_key(void);
 bool ntag424_recognized(void);
 
 // One authenticated Key 1 session per PN532 activation: a read opens it, and
-// a write or verify read in the same activation reuses it.
+// a write in the same activation reuses it. A read with the session still
+// open (the verify read after a write) returns the image it last read or
+// wrote, without an exchange.
 
 // For an ISO-DEP target that isn't an NTAG 424 DNA (e.g. a phone), returns
 // CARD_DETECTED_NOT_READABLE. Otherwise like ev1_read_card.
