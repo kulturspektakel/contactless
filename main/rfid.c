@@ -38,7 +38,10 @@ static uint8_t PAGE_4[16] = {
 };
 card_info_t current_card = {0};
 
-#define MINIMUM_CARD_TIME 1500
+// ms the screen of the last card event (balance, error) stays up at least,
+// counted from when the event was sent: a write's result comes up only after
+// the write
+#define MINIMUM_CARD_TIME 2000
 #define RFID_POLL_INTERVAL 100  // ms between polls while no card is present
 #define RFID_POLL_TIMEOUT 500   // ms; one activation attempt answers well within this
 #define VAS_COOLDOWN 3000       // ms with the field off after an Apple VAS read
@@ -409,13 +412,6 @@ static bool handle_wallet_pass(void) {
   if (pass_read) {
     trigger_event(read_wallet_pass(pass, pass_length, &current_card));
   }
-  // VAS (software ECDH) is the deepest path on this task; this shows how
-  // much of the RFID task stack it leaves unused.
-  ESP_LOGI(
-      RFID_TASK,
-      "Stack headroom after VAS read: %u bytes",
-      (unsigned)uxTaskGetStackHighWaterMark(NULL)
-  );
   pn532_set_rf_field(false);
   vTaskDelay(VAS_COOLDOWN / portTICK_PERIOD_MS);
   pn532_set_rf_field(true);
@@ -472,16 +468,17 @@ void rfid(void* params) {
 
   xEventGroupSetBits(event_group, RFID_INITIALIZED);
   ESP_LOGI(RFID_TASK, "Start scanning for tags");
-  int64_t card_seen_at = 0;
+  // When the last card event was sent; 0 if this presentation sent none.
+  int64_t shown_since = 0;
 
   while (1) {
-    if (card_seen_at > 0) {
+    if (shown_since > 0) {
       wait_for_removal();
-      int64_t card_seen_for = (esp_timer_get_time() - card_seen_at) / 1000;
-      ESP_LOGI(RFID_TASK, "card seen for %lld", card_seen_for);
-      card_seen_at = 0;
+      int64_t shown_for = (esp_timer_get_time() - shown_since) / 1000;
+      ESP_LOGI(RFID_TASK, "card event shown for %lld ms", shown_for);
+      shown_since = 0;
       vTaskDelay(
-          (card_seen_for < MINIMUM_CARD_TIME ? (MINIMUM_CARD_TIME - card_seen_for) : 0) /
+          (shown_for < MINIMUM_CARD_TIME ? (MINIMUM_CARD_TIME - shown_for) : 0) /
           portTICK_PERIOD_MS
       );
       trigger_event(CARD_REMOVED);
@@ -506,8 +503,8 @@ void rfid(void* params) {
     }
 
     if (is_old_card(&uid)) {
-      card_seen_at = esp_timer_get_time();
       trigger_event(CARD_DETECTED_OLD_CARD);
+      shown_since = esp_timer_get_time();
       continue;
     }
 
@@ -520,7 +517,6 @@ void rfid(void* params) {
     }
 
     ESP_LOGI(RFID_TASK, "New card present");
-    int64_t card_detected_at = esp_timer_get_time();
     event_t read_status = read_card(&uid, &current_card);
     // A card (not a phone) that dropped out mid-read is brought back and read
     // again.
@@ -536,8 +532,8 @@ void rfid(void* params) {
       wait_for_removal();
       continue;
     }
-    card_seen_at = card_detected_at;
     trigger_event(read_status);
+    shown_since = esp_timer_get_time();
 
     if (current_state.mode != WRITE_CARD && current_state.mode != WRITE_CARD_INITIALIZE) {
       continue;
@@ -620,5 +616,6 @@ void rfid(void* params) {
     }
 
     trigger_event(success ? WRITE_SUCCESSFUL : WRITE_UNSUCCESSFUL);
+    shown_since = esp_timer_get_time();  // the write's result replaces the read's
   }
 }

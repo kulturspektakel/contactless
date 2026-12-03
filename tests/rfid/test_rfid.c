@@ -35,7 +35,11 @@ static uint8_t written_pages[64];
 static uint8_t written_bytes[64][4];
 static event_t terminal_event;
 static event_t events[8];
+static int64_t event_times[8]; /* fake clock when each event was sent */
 static unsigned event_count;
+/* Normally a write result ends the presentation; set to follow it on to the
+ * card's removal. */
+static bool run_past_write_result;
 static vas_result_t vas_outcome;
 static uint8_t vas_payload[VAS_PAYLOAD_SIZE];
 static size_t vas_payload_length;
@@ -270,8 +274,9 @@ card_error_t validate_values(int balance, int deposit) {
 void trigger_event(event_t event) {
   CHECK(event != FATAL_ERROR);
   CHECK(event_count < sizeof(events) / sizeof(events[0]));
+  event_times[event_count] = fake_now;
   events[event_count++] = event;
-  if (event == WRITE_SUCCESSFUL || event == WRITE_UNSUCCESSFUL) {
+  if ((event == WRITE_SUCCESSFUL || event == WRITE_UNSUCCESSFUL) && !run_past_write_result) {
     terminal_event = event;
     CHECK(in_task);
     longjmp(task_exit, 1);
@@ -333,6 +338,7 @@ static void begin_case(const char *name) {
   memset(written_pages, 0, sizeof(written_pages));
   memset(written_bytes, 0, sizeof(written_bytes));
   terminal_event = FATAL_ERROR;
+  run_past_write_result = false;
   vas_outcome = VAS_NOT_PRESENT;
   vas_payload_length = 0;
   put_card_payload(&current_card);
@@ -513,6 +519,22 @@ static void test_retry_loop(void) {
   CHECK(run_presentation() == 1 && terminal_event == WRITE_SUCCESSFUL);
   CHECK(gone_polls == 0 && increments == 1 && physical_counter == 41);
   check_target_payload();
+
+  begin_case("a balance stays up for the minimum time after the read's event");
+  current_state.mode = CHARGE_LIST;
+  CHECK(run_presentation() == 2 && event_count == 2);
+  CHECK(events[0] == CARD_DETECTED_OK && events[1] == CARD_REMOVED);
+  CHECK(event_times[1] - event_times[0] == MINIMUM_CARD_TIME * 1000);
+
+  begin_case("a slow write's result stays up for the minimum time after it is sent");
+  failed_counter_reads = UINT64_C(1) << 1; /* recovery makes the write take a while */
+  gone_from_reselection = 1;
+  gone_polls = 5;
+  run_past_write_result = true;
+  CHECK(run_presentation() == 2 && event_count == 3);
+  CHECK(events[0] == CARD_DETECTED_OK && events[1] == WRITE_SUCCESSFUL);
+  CHECK(events[2] == CARD_REMOVED && event_times[1] > event_times[0]);
+  CHECK(event_times[2] - event_times[1] == MINIMUM_CARD_TIME * 1000);
 
   begin_case("a read that drops out is read again before any card event");
   current_state.mode = CHARGE_LIST;

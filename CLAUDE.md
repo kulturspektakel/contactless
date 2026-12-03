@@ -79,8 +79,10 @@ after any defaults change.
   restarts cleanly) and polls for the same UID within
   `CARD_RECOVERY_WINDOW` (1.5 s, shared by a write's retries), so a card
   that briefly dropped out completes in the same presentation instead of
-  showing WRITE_FAILED. A presentation that never sent a card event skips
-  `MINIMUM_CARD_TIME` and polls again right after removal.
+  showing WRITE_FAILED. `MINIMUM_CARD_TIME` (2 s) keeps the last card
+  event's screen up, counted from when that event was sent — after a write,
+  from `WRITE_SUCCESSFUL`, not the read. A presentation that never sent a
+  card event skips it and polls again right after removal.
 - `main/ev1.c` — Mifare Ultralight EV1 chip driver: password/PACK, page
   layout, hardware counter, init, and the payment-write reconciliation.
   Chip-specific code goes in its driver, not in `rfid.c`.
