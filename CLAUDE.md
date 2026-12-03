@@ -264,9 +264,11 @@ how it's computed breaks signature verification on existing cards.
 ## NTAG 424 DNA cards
 
 New regular cards (never crew; crew init ignores them) are NTAG 424 DNA,
-alongside the EV1 cards. The NDEF file holds the exact same URL and card
-image as an EV1 card, so phones and the website see no difference. No SUN /
-SDM. Section numbers below refer to the NT4H2421Gx datasheet, Rev. 3.0.
+alongside the EV1 cards. The NDEF file holds the EV1 payload under a
+one-dollar prefix, `https://kult.cash/$/<payload>` (EV1: `/$$/`); the driver
+turns it into the usual `/$$/` card image for `parse_card` and the payment
+baseline (`raw_payload`), so only the NDEF file differs. No SUN / SDM.
+Section numbers below refer to the NT4H2421Gx datasheet, Rev. 3.0.
 
 - **Keys.** All five AES keys are derived per card (AN10922) from one master
   key, NVS `device_config/ntag_key` (16-byte blob, never in the repo; the
@@ -283,7 +285,7 @@ SDM. Section numbers below refer to the NT4H2421Gx datasheet, Rev. 3.0.
   authenticated with it gets MAC'd reads (§8.2.3.3) — the balance it charges
   against comes from that card in that session.
 - **Atomic writes.** A single-frame `WriteData` ≤ 128 bytes is tear-proof
-  (§8.6): the card has the old image or the new one. The whole 43-byte NDEF
+  (§8.6): the card has the old image or the new one. The whole 42-byte NDEF
   message goes in one unchained frame (~64-byte APDU, hence
   `PN532_MAX_CMDLEN`); don't split it or let it chain.
 - **One session per tap.** The driver keeps one Key 1 session per PN532

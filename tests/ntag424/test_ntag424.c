@@ -631,14 +631,15 @@ static void test_keys_and_layout(void) {
     }
   }
 
-  begin_case("the NDEF message carries the EV1 TLV contents and fits one frame");
-  static const uint8_t ev1[] = {0x29, 0xD1, 0x01, 0x25, 0x55, 0x04, 'k', 'u', 'l', 't',
-                                '.',  'c',  'a',  's',  'h',  '/',  '$', '$', '/'};
+  begin_case("the NDEF message is a kult.cash/$/ URL and fits one frame");
+  static const uint8_t url[] = {0x28, 0xD1, 0x01, 0x24, 0x55, 0x04, 'k', 'u', 'l',
+                                't',  '.',  'c',  'a',  's',  'h',  '/', '$', '/'};
   card_info_t card = {.type = REGULAR};
   uint8_t ndef[NDEF_LENGTH];
   CHECK(build_ndef(&card, ndef));
-  CHECK(NDEF_LENGTH == 43 && ndef[0] == 0 && memcmp(ndef + 1, ev1, sizeof(ev1)) == 0);
-  CHECK(5 + sizeof(NDEF_ACCESS) + NDEF_LENGTH + MAC_LENGTH + 1 == 64);
+  CHECK(NDEF_LENGTH == 42 && ndef[0] == 0 && memcmp(ndef + 1, url, sizeof(url)) == 0);
+  CHECK(ndef[sizeof(url) + 1] == 'A' && ndef[NDEF_LENGTH - 1] == 'A');
+  CHECK(5 + sizeof(NDEF_ACCESS) + NDEF_LENGTH + MAC_LENGTH + 1 <= 64);
 }
 
 /* ---- flows against the simulated tag ---- */

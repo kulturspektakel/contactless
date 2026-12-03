@@ -3,8 +3,8 @@
 #include <stdbool.h>
 #include "rfid.h"
 
-// NTAG 424 DNA cards (regular cards only). The NDEF file holds the same URL
-// and card image as an EV1 card, readable by anyone. Writes need AES keys
+// NTAG 424 DNA cards (regular cards only). The NDEF file holds an EV1 card's
+// payload under "https://kult.cash/$/", readable by anyone. Writes need AES keys
 // derived per card from one master key: Key 0 for init, Key 1 for the card
 // image. Section numbers refer to the NT4H2421Gx datasheet, Rev. 3.0.
 

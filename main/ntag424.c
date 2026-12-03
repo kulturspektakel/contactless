@@ -40,10 +40,10 @@ static const char* TAG = "ntag424";
 #define STATUS_AUTHENTICATION_ERROR 0xAE
 #define STATUS_FAILED (-1)  // transport or protocol failure, no status from the card
 
-// NLEN, then one URI record: "https://kult.cash" and the card image (prefix
-// and payload). The same NDEF message as on an EV1 card.
-#define NDEF_IMAGE_OFFSET 16
-#define NDEF_PAYLOAD_OFFSET (NDEF_IMAGE_OFFSET + 4)
+// NLEN, then one URI record: "https://kult.cash/$/" and the payload. EV1
+// cards carry the same payload under "/$$/"; the driver hands parse_card that
+// card image, so only the NDEF file differs.
+#define NDEF_PAYLOAD_OFFSET 19
 #define NDEF_LENGTH (NDEF_PAYLOAD_OFFSET + PAYLOAD_BASE64_LENGTH)
 static const uint8_t NDEF_HEADER[NDEF_PAYLOAD_OFFSET] = {
     // clang-format off
@@ -51,7 +51,7 @@ static const uint8_t NDEF_HEADER[NDEF_PAYLOAD_OFFSET] = {
     0xD1, 0x01, NDEF_LENGTH - 6, 'U',   // short well-known URI record
     0x04,                               // "https://"
     'k', 'u', 'l', 't', '.', 'c', 'a', 's', 'h',
-    '/', '$', '$', '/',                 // regular card image prefix
+    '/', '$', '/',                      // regular 424 card prefix
     // clang-format on
 };
 // ReadData / WriteData header: file, offset, length (LSB first).
@@ -626,6 +626,18 @@ static bool write_card_session(const uint8_t ndef[NDEF_LENGTH]) {
   return true;
 }
 
+// The card image (the EV1 prefix "/$$/" and the payload) of an NDEF file
+// holding a regular card.
+static bool ndef_image(const uint8_t ndef[NDEF_LENGTH], uint8_t image[CARD_IMAGE_LENGTH]) {
+  if (memcmp(ndef, NDEF_HEADER, sizeof(NDEF_HEADER)) != 0) {
+    return false;
+  }
+  memset(image, 0, CARD_IMAGE_LENGTH);
+  memcpy(image, "/$$/", 4);
+  memcpy(image + 4, ndef + NDEF_PAYLOAD_OFFSET, PAYLOAD_BASE64_LENGTH);
+  return true;
+}
+
 event_t ntag424_read_card(byte_array_t* uid, card_info_t* card) {
   card_info_t new_card = {.chip = CHIP_NTAG424};
   memcpy(new_card.id, uid->bytes, LENGTH_ID);
@@ -645,12 +657,11 @@ event_t ntag424_read_card(byte_array_t* uid, card_info_t* card) {
     }
   }
 
-  if (memcmp(card_session.ndef, NDEF_HEADER, sizeof(NDEF_HEADER)) != 0) {
+  uint8_t image[CARD_IMAGE_LENGTH];
+  if (!ndef_image(card_session.ndef, image)) {
     ESP_LOGE(TAG, "NDEF file doesn't hold a regular card image");
     return CARD_DETECTED_INVALID;
   }
-  uint8_t image[CARD_IMAGE_LENGTH] = {0};
-  memcpy(image, card_session.ndef + NDEF_IMAGE_OFFSET, NDEF_LENGTH - NDEF_IMAGE_OFFSET);
   memcpy(new_card.raw_payload, image, sizeof(image));
   new_card.raw_payload_valid = true;
   return parse_card(image, new_card, NULL, card);  // no hardware counter
@@ -685,13 +696,10 @@ bool ntag424_write_card(card_info_t* card, const card_info_t* baseline) {
     ESP_LOGI(TAG, "Card already holds the pending image");  // a lost response
     return true;
   }
-  // baseline->raw_payload is the card image (prefix and payload) after the header.
-  if (memcmp(card_session.ndef, NDEF_HEADER, NDEF_IMAGE_OFFSET) != 0 ||
-      memcmp(
-          card_session.ndef + NDEF_IMAGE_OFFSET,
-          baseline->raw_payload,
-          NDEF_LENGTH - NDEF_IMAGE_OFFSET
-      ) != 0) {
+  // baseline->raw_payload is the card image ntag424_read_card built.
+  uint8_t image[CARD_IMAGE_LENGTH];
+  if (!ndef_image(card_session.ndef, image) ||
+      memcmp(image, baseline->raw_payload, CARD_IMAGE_LENGTH) != 0) {
     ESP_LOGE(TAG, "Card contents conflict with pending transaction");
     return false;
   }

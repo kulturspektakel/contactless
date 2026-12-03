@@ -16,9 +16,9 @@ section of [`CLAUDE.md`](../CLAUDE.md); the driver is
 | Crew init ignores 424s | done, not yet checked on hardware |
 | Payments (`WRITE_CARD`: charge, cash-out, repair) | done; top-up and charge worked on hardware, incl. completing after a lost write on re-presentation |
 
-The payload in the NDEF file is byte-for-byte the EV1 format
-(`https://kult.cash/$$/<23 chars>`, salted SHA-1 signature), so the website
-needs no changes. No SUN/SDM.
+The payload in the NDEF file is byte-for-byte the EV1 format (23 chars,
+salted SHA-1 signature), but under a one-dollar prefix:
+`https://kult.cash/$/<23 chars>` (EV1: `/$$/`). No SUN/SDM.
 
 ## Hardware test findings
 
