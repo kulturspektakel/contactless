@@ -77,10 +77,11 @@ static void resetPN532() {
   gpio_set_level(RESET_PIN, 0);
   vTaskDelay(400 / portTICK_PERIOD_MS);
   gpio_set_level(RESET_PIN, 1);
-  vTaskDelay(
-      10 / portTICK_PERIOD_MS
-  );  // Small delay required before taking other actions after reset.
-  //	 See timing diagram on page 209 of the datasheet, section 12.23.
+  // The PN532 needs a moment after reset before it answers (datasheet §12.23,
+  // p. 209). One tick (10 ms) can end at once, and commands no longer sleep
+  // before they are sent, so the first one (SAMConfiguration) sometimes went
+  // unacknowledged at boot. Only boot and the antenna test pay for this.
+  vTaskDelay(pdMS_TO_TICKS(50));
 }
 
 /**************************************************************************/
@@ -128,7 +129,6 @@ static bool writecommand(const uint8_t* cmd, uint8_t cmdlen) {
   frame[6 + cmdlen] = (uint8_t)-checksum;
   frame[7 + cmdlen] = PN532_POSTAMBLE;
 
-  vTaskDelay(pdMS_TO_TICKS(10));
   return pn532_write_frame(frame, cmdlen + 8);
 }
 
@@ -228,7 +228,9 @@ bool pn532_init(uint8_t sda, uint8_t scl, uint8_t reset, uint8_t irq, i2c_port_t
   conf.sda_pullup_en = GPIO_PULLUP_DISABLE;
   conf.scl_io_num = SCL_PIN;
   conf.scl_pullup_en = GPIO_PULLUP_DISABLE;
-  conf.master.clk_speed = 100000;
+  // The PN532's maximum. The DS3231 RTC on the same bus (time_sync.c) also
+  // runs it at 400 kHz, so the two drivers don't fight over the clock.
+  conf.master.clk_speed = 400000;
   conf.clk_flags = 0;
 
   if (i2c_param_config(PN532_I2C_PORT, &conf) != ESP_OK) {
@@ -637,7 +639,14 @@ bool iso14443a_in_data_exchange(
   pn532_packetbuffer[0] = PN532_COMMAND_INDATAEXCHANGE;
   pn532_packetbuffer[1] = _inListedTag;
   memcpy(pn532_packetbuffer + 2, send, send_len);
-  int length = pn532_exchange_sized(send_len + 2, I2C_READ_TIMEOUT, PN532_MAX_FRAMESIZ);
+  // Read only what response can take (frame overhead, status, data): a full
+  // frame takes ~6 ms on the bus even for a 2-byte answer. A longer response
+  // fails as a malformed frame and resynchronizes; it would fail anyway.
+  uint16_t read_len = *response_len + 10;
+  if (read_len > PN532_MAX_FRAMESIZ) {
+    read_len = PN532_MAX_FRAMESIZ;
+  }
+  int length = pn532_exchange_sized(send_len + 2, I2C_READ_TIMEOUT, read_len);
   if (length < 1) {
     ESP_LOGE(TAG, "InDataExchange: no PN532 response (%d)", length);
     return false;

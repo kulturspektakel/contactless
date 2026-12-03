@@ -838,10 +838,13 @@ static void test_iso_dep(void) {
   response_size = 100;
   expect_command(apdu_command, sizeof(apdu_command));
   expect_ack();
-  expect_response_read(0x41, data, sizeof(data), PN532_MAX_FRAMESIZ + 1);
+  /* Only what the buffer can take is read: I2C status, frame overhead, status
+   * byte and 100 data bytes. The cut-off frame needs a resync. */
+  expect_response_read(0x41, data, sizeof(data), 1 + 100 + 10);
   require(!iso14443a_in_data_exchange(apdu, sizeof(apdu), response, &response_size),
           "oversized APDU response accepted");
   require(response_size == 100 && response[0] == 0xA5, "rejected response changed output");
+  require(pn532_needs_resync, "cut-off response did not require resynchronization");
   finish_case();
 }
 
